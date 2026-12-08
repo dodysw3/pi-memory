@@ -1,0 +1,28 @@
+{
+	"name": "pi-memory",
+	"version": "1.0.0",
+	"description": "On-demand, per-project durable memory for the pi coding agent: memory tool, ZCode-style background auto-extraction, file-per-fact storage, injected prompt section.",
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"pi",
+		"memory",
+		"ai-agent"
+	],
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/dodysw3/pi-memory.git"
+	},
+	"files": [
+		"extensions",
+		"README.md",
+		"CHANGELOG.md",
+		"LICENSE"
+	],
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"typebox": "*"
+	}
+}
