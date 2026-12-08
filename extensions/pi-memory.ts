@@ -1351,7 +1351,15 @@ function notifyDreamDone(ctx: ExtensionContext, changed: string[], removed: stri
 async function runDream(ctx: ExtensionContext, dir: string, focus: string): Promise<void> {
 	const files = listMemoryFiles(dir);
 	if (files.length === 0) {
-		if (ctx.hasUI) ctx.ui.notify("memory: nothing to consolidate — no fact files yet", "info");
+		const journalCount = readLog(dir).length;
+		if (ctx.hasUI) {
+			ctx.ui.notify(
+				journalCount > 0
+					? `memory: nothing to consolidate — no fact files yet (${journalCount} journal entries). Dream consolidates memories/*.md; fact files come from auto-extraction or "durable: true" promotion.`
+					: "memory: nothing to consolidate — empty store.",
+				"info",
+			);
+		}
 		return;
 	}
 	if (dreamingDirs.has(dir)) {
