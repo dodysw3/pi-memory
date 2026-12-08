@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.2.0] - 2026-12-08
+
+- `/mem dream [focus]`: manual store consolidation (Claude Code Auto Dream
+  parity, manual trigger). A confined subagent (the same read/grep/find/ls +
+  write_memory/delete_memory tools as extraction, turn-capped at
+  `dreamMaxTurns`) reviews the whole store: merges near-duplicate fact files
+  (keeping the original `created` date), resolves contradictions (newer
+  information wins), and deletes superseded facts. Idempotent — re-running on
+  a consolidated store is a no-op.
+- Dream bookkeeping happens host-side: changed files are journaled with a
+  `(consolidated)` prefix (tool `dream`), journal lines for removed files are
+  dropped (no recall leak), the `MEMORY.md` index is rebuilt, and the project
+  snapshot + `lastDreamAt` are recorded in `state.json`. The subagent never
+  touches `MEMORY.md` or `log.jsonl` directly.
+- Single-flight: an in-process set plus a cross-process `.dream.lock` (atomic
+  `wx` create, 30-minute stale takeover); extraction passes skip while a dream
+  runs, and `/mem dream` refuses while an extraction pass is in flight.
+- Shared `journalPassChanges` helper now backs both the extraction and dream
+  passes (diff → journal → drop removed lines → rebuild index → snapshot).
+- Config: `dreamModel` ("" = `autoExtractModel`, then the session model) and
+  `dreamMaxTurns` (default 12).
+
 ## [1.1.0] - 2026-12-08
 
 - `memory forget` action: delete an exact fact file (`file:`) or the best query

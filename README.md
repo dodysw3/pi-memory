@@ -31,10 +31,17 @@ directory.
   time (a run settling mid-pass marks *pending*; the latest snapshot wins). Skipped
   when the memory tool already wrote this run, or when no new real user prose since
   the last pass. Falls back to a single-shot pass if SDK session setup fails.
+- **`/mem dream` consolidation** — a manual, idempotent consolidation pass (Claude
+  Code Auto Dream parity): a confined subagent reviews the *whole* store, merges
+  near-duplicate fact files, resolves contradictions (newer information wins), and
+  deletes superseded facts. The index and journal are updated host-side afterwards;
+  single-flight via an in-process set + `.dream.lock`, and extraction passes skip
+  while a dream runs.
 - **Injected `<memory>` section** — recent durable entries in the system prompt,
   snapshotted once per session so the prompt stays prefix-cache friendly.
 - **`/mem` commands** — `/mem` (latest entries), `/mem last [n]`, `/mem path`,
-  `/mem auto on|off`, `/mem zcode [dir]` (idempotent one-way import from ZCode's
+  `/mem auto on|off`, `/mem dream [focus]` (consolidate the store),
+  `/mem zcode [dir]` (idempotent one-way import from ZCode's
   per-project memory store; nothing is imported automatically).
 - **Privacy by construction** — extraction never persists secrets/credentials;
   genuine "don't remember this" opt-outs in the transcript are respected, and a
@@ -75,9 +82,10 @@ Just work. Durable writes happen two ways:
    durable facts the conversation produced. Toggle with `/mem auto off|on`, or
    `"autoExtract": false` in `.pi/memory/config.json`.
 
-Inspect with `/mem`, search with the `memory` tool (`recall`), and edit `MEMORY.md`
-by hand anytime — curated content above the `## Memory files` heading is never touched
-by the extension.
+Inspect with `/mem`, consolidate the store with `/mem dream` (merges duplicates,
+resolves contradictions, removes superseded facts), search with the `memory` tool
+(`recall`), and edit `MEMORY.md` by hand anytime — curated content above the
+`## Memory files` heading is never touched by the extension.
 
 ### Config (`.pi/memory/config.json`)
 
@@ -88,6 +96,8 @@ by the extension.
 | `autoExtractMinWords` | `3` | Words of new user prose needed to trigger a pass |
 | `autoExtractMaxTurns` | `5` | Tool-call rounds the subagent may use |
 | `autoExtractModel` | `""` | Model override `"provider/modelId"` ("" = active model) |
+| `dreamMaxTurns` | `12` | Tool-call rounds the `/mem dream` subagent may use |
+| `dreamModel` | `""` | Model override for `/mem dream` ("" = `autoExtractModel`, then active model) |
 | `injectBudgetChars` | `2400` | Char budget of the injected prompt section |
 | `recallBudgetChars` | `24576` | Char budget of recall results per session |
 | `maxLogBytes` | `4194304` | log.jsonl rotation ceiling (oldest half dropped) |

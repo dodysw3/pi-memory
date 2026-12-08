@@ -1,6 +1,6 @@
 {
 	"name": "pi-memory",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"description": "On-demand, per-project durable memory for the pi coding agent: memory tool, ZCode-style background auto-extraction, file-per-fact storage, injected prompt section.",
 	"keywords": [
 		"pi-package",
