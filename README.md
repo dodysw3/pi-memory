@@ -20,9 +20,10 @@ directory.
 ## Features
 
 - **`memory` tool** — `remember` (store a decision/action/note/context/task;
-  `durable: true` promotes it to a fact file + index pointer), `recall` (token-scored
-  search with per-session query cache, surfaced-entry ranking, and a char budget),
-  `recent`.
+  `durable: true` promotes it to a fact file + index pointer), `forget` (delete
+  an exact fact file or the best query matches — file, journal lines, and index
+  pointers), `recall` (token-scored search with per-session query cache,
+  surfaced-entry ranking, and a char budget), `recent`.
 - **Background auto-extraction** — after each settled run, a tool-equipped subagent
   (read/grep/find/ls over the project + a `write_memory` tool confined to
   `.pi/memory/memories/`, turn-capped) decides what durable facts the conversation
@@ -36,8 +37,10 @@ directory.
   `/mem auto on|off`, `/mem zcode [dir]` (idempotent one-way import from ZCode's
   per-project memory store; nothing is imported automatically).
 - **Privacy by construction** — extraction never persists secrets/credentials;
-  genuine "don't remember this" opt-outs in the transcript are respected. Turn-scoped
-  instructions ("just do X", "don't call tools") do not block curation.
+  genuine "don't remember this" opt-outs in the transcript are respected, and a
+  "forget X" request deletes the matching memory instead of leaving it to
+  resurface. Turn-scoped instructions ("just do X", "don't call tools") do not
+  block curation.
 
 ## Install
 

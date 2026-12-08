@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.1.0] - 2026-12-08
+
+- `memory forget` action: delete an exact fact file (`file:`) or the best query
+  matches (up to 10) — removes the fact file(s), journal lines, and index
+  pointers; MEMORY.md curated notes are never touched.
+- Extraction subagent gains a confined `delete_memory` tool: a transcript
+  "forget X" request now deletes the matching fact file and drops its journal
+  lines (no content tombstones that recall could resurface).
+- Direct-write gate (ZCode parity): an extraction pass is skipped when
+  `memories/` changed on disk since the last pass (project-level hash snapshot
+  in `state.json`, survives sessions); the skip refreshes the snapshot so the
+  next pass runs normally.
+- Extraction prompts: parallel-reads-then-parallel-writes workflow and a
+  no-verification stance (ZCode prompt parity); content the user asked to
+  forget is never saved or resurrected.
+- Auto-extract notifications list the changed files and warn that this session's
+  injected `<memory>` snapshot predates them.
+
 ## [1.0.0] - 2026-12-08
 
 Initial release.
