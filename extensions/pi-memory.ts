@@ -653,10 +653,22 @@ export function importZcodeStore(opts: {
 			continue;
 		}
 		const mem = parseZcodeMemory(raw, basename(file, ".md"));
-		let name = slugify(mem.title, 80, "._-") || basename(file, ".md");
-		let dest = join(importDir, `${name}.md`);
-		for (let i = 2; existsSync(dest) && readFileSync(dest, "utf8") !== raw; i++) {
-			dest = join(importDir, `${name}-${i}.md`);
+		// Reuse the copy path this source was previously assigned, when unshared, so an
+		// edited note updates its copy in place. Forking to a -2 path here would hand
+		// promotion a new basename identity: it would create a second card and leave the
+		// stale one active (both versions "live" in memories/).
+		let dest: string | undefined;
+		const prevDest = prev?.file;
+		if (prevDest && dirname(prevDest) === importDir) {
+			const shared = Object.entries(manifest).some(([other, rec]) => other !== file && rec.file === prevDest);
+			if (!shared) dest = prevDest;
+		}
+		if (!dest) {
+			const name = slugify(mem.title, 80, "._-") || basename(file, ".md");
+			dest = join(importDir, `${name}.md`);
+			for (let i = 2; existsSync(dest) && readFileSync(dest, "utf8") !== raw; i++) {
+				dest = join(importDir, `${name}-${i}.md`);
+			}
 		}
 		writeFileSync(dest, raw, "utf8");
 		appendLog(opts.storeDir, {

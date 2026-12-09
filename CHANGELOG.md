@@ -38,6 +38,14 @@
   journal itself stays append-only — nothing in `log.jsonl` is rewritten.
   Dedupe happens inside the once-per-session section snapshot, so the
   system prompt remains byte-stable across turns (prefix-cache friendly).
+- **Fixed:** ZCode reimport identity — reimporting an edited note (same source
+  path) now reuses the copy path already assigned to that source instead of
+  forking a `-2.md` duplicate, so `/mem zcode promote` refreshes the existing
+  card instead of creating a second one and leaving both versions active in
+  `memories/`. The assigned path is reused unless another source shares it
+  (then the edit forks, keeping the shared copy intact); a title change no
+  longer renames the copy. Regression tests: `npm test`
+  (`test/zcode-reimport.test.ts`).
 
 ## [1.3.0] - 2026-12-09
 

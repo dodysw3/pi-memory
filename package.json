@@ -20,6 +20,9 @@
 		"CHANGELOG.md",
 		"LICENSE"
 	],
+	"scripts": {
+		"test": "node --test test/"
+	},
 	"peerDependencies": {
 		"@earendil-works/pi-ai": "*",
 		"@earendil-works/pi-coding-agent": "*",
