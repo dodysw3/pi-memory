@@ -34,17 +34,25 @@ directory.
   time (a run settling mid-pass marks *pending*; the latest snapshot wins). Skipped
   when the memory tool already wrote this run, or when no new real user prose since
   the last pass. Falls back to a single-shot pass if SDK session setup fails.
-- **`/mem dream` consolidation** — a manual, idempotent consolidation pass (Claude
-  Code Auto Dream parity): a confined subagent reviews the *whole* store, merges
-  near-duplicate fact files, resolves contradictions (newer information wins), and
-  deletes superseded facts. The index and journal are updated host-side afterwards;
-  single-flight via an in-process set + `.dream.lock`, and extraction passes skip
+- **`/mem dream` consolidation** — an idempotent consolidation pass (Claude
+  Code Auto Dream parity): a confined subagent reviews the *whole* store **and
+  recent session transcripts** (narrow grep only), merges near-duplicate fact
+  files, resolves contradictions (newer information wins), deletes superseded
+  facts, recovers durable signal the extractor missed, and reconciles facts
+  against `AGENTS.md` (the maintained doc wins; a newer contradicting fact is
+  annotated, never silently resolved). A failed pass rolls the store back to
+  its pre-dream state. **Auto-dream** fires by default once
+  `autoDreamMinSessions` sessions have settled in `autoDreamMinHours` since the
+  last dream (interactive runs only; `/mem auto-dream off` to disable). The
+  index and journal are updated host-side afterwards; single-flight via an
+  in-process set + PID-checked `.dream.lock`, and extraction passes skip
   while a dream runs.
 - **Injected `<memory>` section** — recent durable entries in the system prompt
   (newest journal line per fact file), snapshotted once per session so the
   prompt stays prefix-cache friendly.
 - **`/mem` commands** — `/mem` (latest entries), `/mem last [n]`, `/mem path`,
-  `/mem auto on|off`, `/mem dream [focus]` (consolidate the store),
+  `/mem auto on|off`, `/mem auto-dream on|off` (consolidation gating),
+  `/mem dream [focus]` (consolidate the store),
   `/mem zcode [dir]` (idempotent one-way import from ZCode's
   per-project memory store; nothing is imported automatically),
   `/mem zcode promote [all|<query>|1,4-9]` (turn imported copies into
@@ -89,7 +97,8 @@ Just work. Durable writes happen two ways:
    `"autoExtract": false` in `.pi/memory/config.json`.
 
 Inspect with `/mem`, consolidate the store with `/mem dream` (merges duplicates,
-resolves contradictions, removes superseded facts), search with the `memory` tool
+resolves contradictions, removes superseded facts — or let auto-dream do it on
+its own gate), search with the `memory` tool
 (`recall`), and edit `MEMORY.md` by hand anytime — curated content above the
 `## Memory files` heading is never touched by the extension.
 
@@ -104,6 +113,9 @@ resolves contradictions, removes superseded facts), search with the `memory` too
 | `autoExtractModel` | `""` | Model override `"provider/modelId"` ("" = active model) |
 | `dreamMaxTurns` | `12` | Tool-call rounds the `/mem dream` subagent may use |
 | `dreamModel` | `""` | Model override for `/mem dream` ("" = `autoExtractModel`, then active model) |
+| `autoDream` | `true` | Fire a consolidation pass on the auto-dream gate (interactive runs only) |
+| `autoDreamMinSessions` | `5` | Sessions touched since the last dream needed to fire |
+| `autoDreamMinHours` | `24` | Hours since the last dream needed to fire |
 | `injectBudgetChars` | `2400` | Char budget of the injected prompt section |
 | `recallBudgetChars` | `24576` | Char budget of recall results per session |
 | `maxLogBytes` | `4194304` | log.jsonl rotation ceiling (oldest half dropped) |

@@ -50,11 +50,17 @@
  *     never creates cards). Bare "promote" lists the copies with their status;
  *     idempotent via a content-hash manifest in zcode-import/promoted.json.
  *   - /mem dream [focus] consolidates the whole store (Claude Code Auto Dream
- *     parity, manual trigger): a confined subagent merges near-duplicate fact
- *     files, resolves contradictions, and deletes superseded facts; index +
- *     journal bookkeeping happens host-side afterwards. Single-flight (in-process
- *     set + .dream.lock); extraction passes skip while a dream runs. Tune with
- *     "dreamModel" and "dreamMaxTurns" in config.json.
+ *     parity): a confined subagent merges near-duplicate fact files, resolves
+ *     contradictions, deletes superseded facts, AND gathers recent signal from
+ *     pi session transcripts (narrow grep only) to recover facts the extractor
+ *     missed; it reconciles facts against AGENTS.md and annotates (never
+ *     silently resolves) ambiguous conflicts. Index + journal bookkeeping
+ *     happens host-side afterwards; a failed pass rolls the store back to its
+ *     pre-dream state. Single-flight (in-process set + PID-checked .dream.lock);
+ *     extraction passes skip while a dream runs. Auto-dream ("autoDream",
+ *     default on, interactive runs only) fires once >= autoDreamMinSessions
+ *     sessions have settled in >= autoDreamMinHours since the last dream.
+ *     Tune with "dreamModel", "dreamMaxTurns", "autoDream*" in config.json.
  *   - ZCode-style background auto-extraction: after each settled run, a
  *     tool-equipped subagent (SDK session: read/grep/find/ls over the project +
  *     write_memory/delete_memory tools confined to .pi/memory/memories/,
@@ -128,6 +134,13 @@ interface Config {
 	dreamModel: string;
 	/** Tool-call rounds the dream subagent may use (consolidation touches many files). */
 	dreamMaxTurns: number;
+	/** Auto-dream: fire a consolidation pass once enough sessions have settled
+	 *  since the last dream (Claude Code auto-dream gating; interactive runs only). */
+	autoDream: boolean;
+	/** Minimum sessions touched since the last dream before auto-dream fires. */
+	autoDreamMinSessions: number;
+	/** Minimum hours since the last dream before auto-dream fires. */
+	autoDreamMinHours: number;
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -143,6 +156,9 @@ const DEFAULT_CONFIG: Config = {
 	autoExtractMaxTurns: 5,
 	dreamModel: "",
 	dreamMaxTurns: 12,
+	autoDream: true,
+	autoDreamMinSessions: 5,
+	autoDreamMinHours: 24,
 };
 
 function projectLabel(cwd: string): string {
@@ -491,15 +507,25 @@ function ensureMemoryMd(dir: string): string {
 	return readFileSync(file, "utf8");
 }
 
-/** Regenerate the auto-managed index section of MEMORY.md from memories/ on disk. Curated content above the heading is never touched. */
+/** Index cap (Claude Code: MEMORY.md stays under 200 lines — an index, not a dump). */
+const MEMORY_INDEX_MAX_LINES = 200;
+
+/** Regenerate the auto-managed index section of MEMORY.md from memories/ on disk. Curated content above the heading is never touched. Capped at MEMORY_INDEX_MAX_LINES pointers (newest kept) so the index stays a scannable hook list, not a dump. */
 function rebuildMemoryIndex(dir: string): number {
-	const count = loadMemoryFiles(dir).length;
+	const all = loadMemoryFiles(dir);
 	const content = ensureMemoryMd(dir);
 	const idx = content.indexOf(`\n${MEMORY_INDEX_HEADING}`);
 	const head = (idx >= 0 ? content.slice(0, idx) : content).replace(/\s+$/, "");
-	const lines = loadMemoryFiles(dir).map(({ file, info }) =>
-		`- [${info.name}](memories/${basename(file)}) — ${truncate(info.description || info.body.slice(0, 160), 160)} \`${info.type}\` (${info.created})`,
-	);
+	const kept = [...all]
+		.sort((a, b) => b.info.created.localeCompare(a.info.created) || a.file.localeCompare(b.file))
+		.slice(0, MEMORY_INDEX_MAX_LINES);
+	const omitted = all.length - kept.length;
+	const lines = kept
+		.sort((a, b) => a.file.localeCompare(b.file))
+		.map(({ file, info }) =>
+			`- [${info.name}](memories/${basename(file)}) — ${truncate(info.description || info.body.slice(0, 160), 160)} \`${info.type}\` (${info.created})`,
+		);
+	if (omitted > 0) lines.push(`- … ${omitted} older file(s) not indexed (cap: ${MEMORY_INDEX_MAX_LINES} lines) — grep .pi/memory/memories/ for them.`);
 	const section = [
 		"",
 		MEMORY_INDEX_HEADING,
@@ -508,7 +534,7 @@ function rebuildMemoryIndex(dir: string): number {
 		...lines,
 	].join("\n");
 	writeFileSync(join(dir, "MEMORY.md"), `${head}\n${section}\n`, "utf8");
-	return count;
+	return all.length;
 }
 
 /** One-line-per-file manifest of existing fact files, for the extraction prompt (ZCode-style dedup manifest). */
@@ -1037,6 +1063,8 @@ function extractionSystemPrompt(): string {
 		"## Rules",
 		"- Use ONLY content from the transcript; never invent or verify beyond it.",
 		`- One fact per entry, self-contained; convert relative dates to absolute (today: ${now().slice(0, 10)}).`,
+		'- Prefer fact + reason: "<fact>. Why: <reason>." The why is what lets a future session',
+		"  judge edge cases instead of following the rule blindly.",
 		"- Turn-scoped requests in the transcript do not exempt content from extraction;",
 		"  genuine opt-outs (sensitive content the user asked not to persist) do.",
 		"- Fewer, higher-value entries beat many marginal ones. An empty list is a good answer.",
@@ -1138,14 +1166,17 @@ function subagentSystemPrompt(maxTurns: number): string {
 		"## Memory file format (write_memory content)",
 		"---",
 		"name: <short-title>",
-		'description: "<one searchable line, <= 200 chars>"',
+		'description: "<one-line hook, <= 150 chars — the MEMORY.md index is rebuilt from these>"',
 		"metadata:",
 		"  type: <decision|action|note|context|task>",
 		`  created: ${now().slice(0, 10)} (keep the original date when updating an existing file)`,
 		"  source: auto-extract",
 		"---",
 		"",
-		"<the full fact: self-contained, a few sentences max, absolute dates>",
+		"<the fact: self-contained, absolute dates, a few sentences max.>",
+		"Then, when they add something: a **Why:** line (the reason/constraint behind it) and a",
+		"**How to apply:** line (when/where it should shape future work) — the why lets a",
+		"future session judge edge cases instead of following blindly.",
 		"",
 		"## Workflow",
 		"1. Scan the existing-files manifest in the user message. If the transcript asked to",
@@ -1410,27 +1441,37 @@ function dreamLockPath(dir: string): string {
 	return join(dir, ".dream.lock");
 }
 
-/** Lock-file timestamp; unreadable/absent reads as 0 (stale → takeover). */
-function dreamLockTs(lock: string): number {
+/** Live-pid check for the dream lock (Claude: "lock held by live PID"). EPERM
+ *  means the pid exists but belongs to another user → alive. */
+function pidAlive(pid: number): boolean {
 	try {
-		const obj = JSON.parse(readFileSync(lock, "utf8")) as { ts?: unknown };
-		return typeof obj.ts === "number" ? obj.ts : 0;
-	} catch {
-		return 0;
+		process.kill(pid, 0);
+		return true;
+	} catch (err) {
+		return (err as NodeJS.ErrnoException).code === "EPERM";
 	}
 }
 
 /**
- * Cross-process lock (Claude-style PID+timestamp file, ts-only expiry): atomic
- * create via the "wx" flag; an existing fresh lock rejects, a stale one is
- * taken over. Released best-effort when the pass finishes.
+ * Cross-process lock (Claude-style PID+timestamp file): atomic create via the
+ * "wx" flag. A fresh lock whose pid is dead is a crashed holder → takeover;
+ * a lock with no usable pid falls back to ts-only expiry. Released best-effort
+ * when the pass finishes.
  */
 function acquireDreamLock(dir: string): boolean {
 	const lock = dreamLockPath(dir);
 	ensureDir(dir);
 	if (existsSync(lock)) {
-		if (Date.now() - dreamLockTs(lock) < DREAM_LOCK_STALE_MS) return false;
-		debugLog("dream lock is stale, taking over");
+		let obj: { pid?: unknown; ts?: unknown } = {};
+		try {
+			obj = JSON.parse(readFileSync(lock, "utf8")) as typeof obj;
+		} catch {
+			/* unreadable lock: treat as stale */
+		}
+		const fresh = typeof obj.ts === "number" && Date.now() - obj.ts < DREAM_LOCK_STALE_MS;
+		const pid = typeof obj.pid === "number" ? obj.pid : undefined;
+		if (fresh && (pid === undefined || pidAlive(pid))) return false;
+		debugLog(fresh ? "dream lock holder pid is dead, taking over" : "dream lock is stale, taking over");
 		try {
 			unlinkSync(lock);
 		} catch {
@@ -1455,9 +1496,10 @@ function releaseDreamLock(dir: string): void {
 
 /**
  * Consolidation prompt for the dream subagent (Claude Code Auto Dream's four
- * phases, adapted to pi-memory's store). Unlike extraction, the subagent never
- * touches MEMORY.md or the journal: the index is rebuilt and the journal is
- * re-written host-side after the pass (journalPassChanges).
+ * phases, adapted to pi-memory's store): orient → gather recent signal (session
+ * transcripts + journal) → consolidate → finish. Unlike extraction, the
+ * subagent never touches MEMORY.md or the journal: the index is rebuilt and
+ * the journal is re-written host-side after the pass (journalPassChanges).
  */
 function dreamSystemPrompt(maxTurns: number): string {
 	return [
@@ -1465,13 +1507,16 @@ function dreamSystemPrompt(maxTurns: number): string {
 		"",
 		"You are the consolidation curator for pi-memory, the durable per-project memory of",
 		"this coding agent. The background extractor saves facts one conversation at a time;",
-		"you review the ENTIRE memory store and consolidate it — you are the only pass with",
-		"a global view. Merge near-duplicates, resolve contradictions, and remove superseded",
-		"facts so future sessions get precise memory instead of accumulated drift.",
+		"you review the ENTIRE memory store AND the recent session transcripts and",
+		"consolidate both — you are the only pass with a global view. Merge near-duplicates,",
+		"resolve contradictions, remove superseded facts, and recover durable signal the",
+		"extractor missed, so future sessions get precise memory instead of accumulated",
+		"drift.",
 		`You have a budget of ${maxTurns} tool-call rounds — work efficiently, then stop.`,
 		"",
 		"## Your tools",
-		"- read / grep / find / ls — read memory files and the journal (.pi/memory/log.jsonl).",
+		"- read / grep / find / ls — read memory files, the journal (.pi/memory/log.jsonl),",
+		"  recent session transcripts (paths in the user message), and AGENTS.md.",
 		"- write_memory — create or overwrite ONE file under .pi/memory/memories/. This is your",
 		"  only write path.",
 		"- delete_memory — delete ONE existing file under .pi/memory/memories/.",
@@ -1479,21 +1524,29 @@ function dreamSystemPrompt(maxTurns: number): string {
 		"## Memory file format (write_memory content)",
 		"---",
 		"name: <short-title>",
-		'description: "<one searchable line, <= 200 chars>"',
+		'description: "<one-line hook, <= 150 chars — the MEMORY.md index is rebuilt from these>"',
 		"metadata:",
 		"  type: <decision|action|note|context|task>",
 		`  created: ${now().slice(0, 10)} (keep the ORIGINAL date when merging or updating)`,
 		"  source: dream",
 		"---",
 		"",
-		"<the full fact: self-contained, a few sentences max, absolute dates>",
+		"<the fact: self-contained, absolute dates, a few sentences max.>",
+		"Then, when they add something: a **Why:** line (the reason/constraint behind it) and a",
+		"**How to apply:** line (when/where it should shape future work) — the why lets a",
+		"future session judge edge cases instead of following blindly.",
 		"",
 		"## Workflow (idempotent — a later dream re-examines your work)",
 		"1. Orient: review the manifest of existing files in the user message; read the fact",
 		"   files you suspect overlap or conflict — issue all reads in parallel in one turn.",
-		"2. Gather: the journal (log.jsonl) is append-only history — grep it when you need to",
-		"   know when or why something was written; never rewrite it. Build a picture of",
-		"   duplicates, contradictions, and superseded facts.",
+		"2. Gather recent signal (priority order):",
+		"   a. Session transcripts (the user message lists recent .jsonl files): grep them",
+		"      narrowly for topics you already suspect matter — recover durable facts the",
+		"      extractor missed and synthesize across sessions. These are large files: never",
+		"      read them whole, and do not exhaustively scan them.",
+		"   b. Drift: memories that contradict AGENTS.md or another memory you just read.",
+		"   c. The journal (log.jsonl) is append-only history — grep it when you need to know",
+		"      when or why something was written; never rewrite it.",
 		"3. Consolidate:",
 		"   - near-duplicates → merge into the OLDER file (write_memory with the merged",
 		"     content, original created date kept), then delete the redundant file.",
@@ -1501,17 +1554,29 @@ function dreamSystemPrompt(maxTurns: number): string {
 		"     reversed decision: keep the reversal, delete or update the original).",
 		"   - superseded or wrong facts → delete_memory.",
 		"   - still-valid but imprecise facts → overwrite with corrected content, no delete.",
+		"   - recovered signal worth keeping → save it as a new or updated fact file.",
 		"4. Issue all write_memory and delete_memory calls in parallel in one turn; do not",
 		"   interleave reads and writes across turns.",
 		'5. Finish with one short summary line: what you merged, corrected, or deleted, or "Store is clean."',
 		"",
+		"## Reconcile against AGENTS.md",
+		"AGENTS.md (project root) is the maintained source for project instructions. For each",
+		"fact that captures a convention or procedure AGENTS.md also covers:",
+		"- Fact stale → delete it, or rewrite it to agree if the *why* is still worth keeping.",
+		'- Fact newer and clearly corrects AGENTS.md → do NOT edit AGENTS.md; append "contradicts',
+		'  AGENTS.md — verify which is current" to the fact body and list it in your summary so',
+		"  the user can reconcile.",
+		"- Not a conflict (the fact adds detail or narrows a rule with a stated reason) → leave it.",
+		"",
 		"## Rules",
-		"- Consolidate only what the files and journal show. Do not invent new facts and do",
-		"  not investigate project code to verify them — your read tools are for the memory",
-		"  store, not for verification.",
+		"- Consolidate only what the files, journal, and transcripts show. Do not invent facts.",
+		"- Bounded verification is allowed for high-value facts: check that a named path exists",
+		"  or grep one narrow term for a named flag/function (at most 3 checks per dream). Do",
+		"  not investigate project code beyond that.",
 		"- Merging must not lose information or add details absent from the sources.",
-		"- When in doubt, keep: a redundant file is cheaper than a lost fact. Never guess-",
-		"  delete genuinely ambiguous conflicts — leave both.",
+		"- When in doubt, keep: a redundant file is cheaper than a lost fact. For a genuinely",
+		'  ambiguous conflict, keep both but append "verify which is current — contradicts',
+		'  <other file>" to each body and mention it in your summary.',
 		"- If an earlier dream already consolidated something, leave it alone.",
 		"- Keep one fact per file; kebab-case names; absolute dates.",
 		"- Never write outside .pi/memory/memories/.",
@@ -1534,22 +1599,91 @@ function notifyDreamDone(ctx: ExtensionContext, changed: string[], removed: stri
 	ctx.ui.notify(`memory: dream done — ${parts.join("; ") || "store already clean"}${stale}`, "info");
 }
 
+/** path → content of every fact file (rollback source for a failed dream pass). */
+function readMemoryFileContents(dir: string): Map<string, string> {
+	const out = new Map<string, string>();
+	for (const f of listMemoryFiles(dir)) out.set(`memories/${basename(f)}`, readFileSync(f, "utf8"));
+	return out;
+}
+
+/** Restore memories/ to a pre-pass snapshot: drop files the pass added, rewrite the rest. */
+function rollbackMemoryFiles(dir: string, contents: Map<string, string>): void {
+	try {
+		for (const f of listMemoryFiles(dir)) {
+			if (!contents.has(`memories/${basename(f)}`)) unlinkSync(f);
+		}
+		const memDir = memoriesDir(dir);
+		for (const [rel, content] of contents) writeFileSync(join(memDir, basename(rel)), content, "utf8");
+	} catch (err) {
+		debugLog(`dream rollback failed: ${String(err)}`);
+	}
+}
+
 /**
- * /mem dream: a manual consolidation pass (Claude Code Auto Dream parity, minus
- * the automatic trigger). A tool-equipped subagent (the same confined
- * write_memory/delete_memory tools extraction uses) reviews the whole store:
- * merges near-duplicates, resolves contradictions, deletes superseded facts.
- * Index + journal bookkeeping happens host-side afterwards (journalPassChanges),
- * so the subagent never touches MEMORY.md or log.jsonl. Single-flight: an
- * in-process set plus a cross-process .dream.lock; extraction passes skip while
- * a dream runs (drainExtraction guard). Idempotent by design: re-running on a
- * consolidated store is a no-op.
+ * Recent pi session transcripts for the dream's "gather recent signal" phase —
+ * pi's analogue of Claude Code's daily session logs. Newest first, capped;
+ * `sinceIso` filters to files touched since the last dream (all files when unset).
  */
-async function runDream(ctx: ExtensionContext, dir: string, focus: string): Promise<void> {
+function listRecentSessionFiles(sessionDir: string, sinceIso: string | undefined, cap: number): { path: string; when: string }[] {
+	if (!sessionDir || !existsSync(sessionDir)) return [];
+	const since = sinceIso ? Date.parse(sinceIso) : 0;
+	const out: { path: string; when: string; mtime: number }[] = [];
+	try {
+		for (const ent of readdirSync(sessionDir, { withFileTypes: true })) {
+			if (!ent.isFile() || !ent.name.endsWith(".jsonl")) continue;
+			const path = join(sessionDir, ent.name);
+			let mtime = 0;
+			try {
+				mtime = statSync(path).mtimeMs;
+			} catch {
+				continue;
+			}
+			if (mtime < since) continue;
+			out.push({ path, when: new Date(mtime).toISOString().slice(0, 16).replace("T", " "), mtime });
+		}
+	} catch {
+		return [];
+	}
+	return out
+		.sort((a, b) => b.mtime - a.mtime)
+		.slice(0, cap)
+		.map(({ path, when }) => ({ path, when }));
+}
+
+/** User-message block listing recent session transcripts for the dream (empty when none). */
+function recentSessionBlock(ctx: ExtensionContext, dir: string): string[] {
+	const sessionDir = ctx.sessionManager.getSessionDir();
+	const sessions = listRecentSessionFiles(sessionDir, loadProjectMemState(dir).lastDreamAt, 25);
+	if (sessions.length === 0) return [];
+	return [
+		"",
+		"## Session transcripts (recent signal)",
+		`${sessionDir} — pi session logs (JSONL, large files: grep narrowly, never read whole).`,
+		"Newest first:",
+		...sessions.map((s) => `- ${s.path} (${s.when} UTC)`),
+		"Recover durable facts the extractor missed and synthesize across sessions —",
+		"only for topics you already suspect matter.",
+	];
+}
+
+/**
+ * /mem dream: consolidation pass (Claude Code Auto Dream parity). A tool-equipped
+ * subagent (the same confined write_memory/delete_memory tools extraction uses)
+ * reviews the whole store AND recent session transcripts: merges near-duplicates,
+ * resolves contradictions, deletes superseded facts, recovers durable signal the
+ * extractor missed, and reconciles facts against AGENTS.md. Index + journal
+ * bookkeeping happens host-side afterwards (journalPassChanges), so the subagent
+ * never touches MEMORY.md or log.jsonl; a failed pass rolls the store back to
+ * its pre-dream state. Single-flight: an in-process set plus a cross-process
+ * PID-checked .dream.lock; extraction passes skip while a dream runs
+ * (drainExtraction guard). Idempotent by design: re-running on a consolidated
+ * store is a no-op. `auto` marks the auto-dream path (quieter notices).
+ */
+async function runDream(ctx: ExtensionContext, dir: string, focus: string, auto = false): Promise<void> {
 	const files = listMemoryFiles(dir);
 	if (files.length === 0) {
 		const journalCount = readLog(dir).length;
-		if (ctx.hasUI) {
+		if (ctx.hasUI && !auto) {
 			ctx.ui.notify(
 				journalCount > 0
 					? `memory: nothing to consolidate — no fact files yet (${journalCount} journal entries). Dream consolidates memories/*.md; fact files come from auto-extraction or "durable: true" promotion.`
@@ -1560,16 +1694,16 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string): Prom
 		return;
 	}
 	if (dreamingDirs.has(dir)) {
-		if (ctx.hasUI) ctx.ui.notify("memory: a dream is already running for this project", "info");
+		if (ctx.hasUI && !auto) ctx.ui.notify("memory: a dream is already running for this project", "info");
 		return;
 	}
 	const slot = extractSlots.get(dir);
 	if (slot?.running) {
-		if (ctx.hasUI) ctx.ui.notify("memory: an extraction pass is in flight — run /mem dream again once it settles", "info");
+		if (ctx.hasUI && !auto) ctx.ui.notify("memory: an extraction pass is in flight — run /mem dream again once it settles", "info");
 		return;
 	}
 	if (!acquireDreamLock(dir)) {
-		if (ctx.hasUI) ctx.ui.notify("memory: another pi process is dreaming this project (lock: .pi/memory/.dream.lock)", "info");
+		if (ctx.hasUI && !auto) ctx.ui.notify("memory: another pi process is dreaming this project (lock: .pi/memory/.dream.lock)", "info");
 		return;
 	}
 	dreamingDirs.add(dir);
@@ -1586,6 +1720,7 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string): Prom
 	const memDir = memoriesDir(dir);
 	ensureDir(memDir);
 	const before = snapshotMemoryFiles(dir);
+	const beforeContents = readMemoryFileContents(dir);
 	const loader = new DefaultResourceLoader({
 		cwd: ctx.cwd,
 		agentDir: getAgentDir(),
@@ -1647,6 +1782,7 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string): Prom
 				"",
 				"## Journal",
 				`.pi/memory/log.jsonl — append-only history (${readLog(dir).length} entries). Grep it when you need provenance; never rewrite it.`,
+				...recentSessionBlock(ctx, dir),
 				...(focus ? ["", "## Focus for this dream", focus] : []),
 				"",
 				'Consolidate the store now, or finish with "Store is clean."',
@@ -1655,6 +1791,14 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string): Prom
 		debugLog(
 			`dream finished after ${toolRounds} tool round(s)${capped ? " (turn cap hit)" : ""}; last text: ${(session.getLastAssistantText() ?? "(none)").slice(0, 300)}`,
 		);
+	} catch (err) {
+		// Failed pass: roll the store back to the pre-dream snapshot so a crash never
+		// leaves half-consolidated files without journal entries.
+		rollbackMemoryFiles(dir, beforeContents);
+		if (ctx.hasUI && !auto) ctx.ui.notify(`memory: dream failed — store rolled back (${String(err)})`, "warning");
+		releaseDreamLock(dir);
+		dreamingDirs.delete(dir);
+		return;
 	} finally {
 		clearTimeout(timer);
 		unsubscribe();
@@ -1666,6 +1810,31 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string): Prom
 	notifyDreamDone(ctx, changed, removed);
 	releaseDreamLock(dir);
 	dreamingDirs.delete(dir);
+}
+
+/**
+ * Claude Code auto-dream gating: fire a consolidation pass once enough sessions
+ * have settled since the last dream AND enough time has passed (defaults: 5
+ * sessions / 24h). Interactive runs only, so headless invocations stay fast;
+ * the dream lock and in-flight guards handle races. A store without fact files
+ * is skipped silently (auto-dream has nothing to consolidate yet).
+ */
+async function maybeAutoDream(ctx: ExtensionContext, dir: string): Promise<void> {
+	const cfg = loadConfig(dir);
+	if (!cfg.autoDream || !cfg.autoExtract) return;
+	if (ctx.mode === "print" || ctx.mode === "json") return;
+	try {
+		if (listMemoryFiles(dir).length === 0) return;
+		const last = loadProjectMemState(dir).lastDreamAt;
+		const hours = last ? (Date.now() - Date.parse(last)) / 3600000 : Number.POSITIVE_INFINITY;
+		if (hours < cfg.autoDreamMinHours) return;
+		const sessions = listRecentSessionFiles(ctx.sessionManager.getSessionDir(), last, 50);
+		if (sessions.length < cfg.autoDreamMinSessions) return;
+		debugLog(`auto-dream firing: ${sessions.length} session(s) since last dream (${last ?? "never"})`);
+		await runDream(ctx, dir, "", true);
+	} catch (err) {
+		debugLog(`auto-dream gate error: ${String(err)}`);
+	}
 }
 
 /**
@@ -1811,7 +1980,9 @@ function buildSection(entries: MemoryEntry[], project: string, budget: number): 
 	const lines: string[] = [
 		`Durable memory for project "${project}" (.pi/memory/ in this folder, ${entries.length} entries).`,
 		"These entries were written on purpose and survive compaction and session switches.",
-		"Use the memory tool to add more or search the full log.",
+		"Entries are point-in-time context: verify anything naming a file, flag, or command before",
+		"relying on it, and if one conflicts with what you observe now, trust what you observe —",
+		"then update or remove the stale entry. Use the memory tool to add more or search the full log.",
 		"",
 	];
 	let used = 0;
@@ -1905,12 +2076,16 @@ export default function piMemory(pi: ExtensionAPI) {
 
 	pi.on("agent_settled", async (event, ctx) => {
 		if (event.aborted) return;
-		if (!loadConfig(storeDir(ctx.cwd)).autoExtract) return;
+		const dir = storeDir(ctx.cwd);
+		const cfg = loadConfig(dir);
+		if (!cfg.autoExtract) return;
 		if (ctx.mode === "print" || ctx.mode === "json") {
-			// Await so a short-lived process does not exit mid-call.
+			// Await so a short-lived process does not exit mid-call. Auto-dream is
+			// interactive-only (maybeAutoDream) — headless runs stay fast.
 			await drainExtraction(ctx);
 		} else {
 			void drainExtraction(ctx);
+			void maybeAutoDream(ctx, dir);
 		}
 	});
 
@@ -2123,7 +2298,7 @@ export default function piMemory(pi: ExtensionAPI) {
 
 	pi.registerCommand("mem", {
 		description:
-			"Show this project's durable memory (/mem, /mem last [n], /mem path, /mem zcode [dir], /mem zcode promote [all|query|1,4-9], /mem auto [on|off], /mem dream [focus])",
+			"Show this project's durable memory (/mem, /mem last [n], /mem path, /mem zcode [dir], /mem zcode promote [all|query|1,4-9], /mem auto [on|off], /mem auto-dream [on|off], /mem dream [focus])",
 		handler: async (args, ctx: ExtensionContext) => {
 			const dir = storeDir(ctx.cwd);
 			const [sub, ...rest] = (args ?? "").trim().split(/\s+/);
@@ -2146,6 +2321,25 @@ export default function piMemory(pi: ExtensionAPI) {
 				} else {
 					const cfg = loadConfig(dir);
 					ctx.ui.notify(`memory: auto-extraction is ${cfg.autoExtract ? "ON" : "OFF"} (/mem auto on|off)`, "info");
+				}
+				return;
+			}
+			if (sub === "auto-dream") {
+				const mode = rest[0];
+				if (mode === "on" || mode === "off") {
+					saveConfig(dir, { autoDream: mode === "on" });
+					const cfg = loadConfig(dir);
+					ctx.ui.notify(
+						`memory: auto-dream ${mode === "on" ? "enabled" : "disabled"} for ${projectLabel(ctx.cwd)} — gate: >= ${cfg.autoDreamMinSessions} sessions in >= ${cfg.autoDreamMinHours}h since the last dream (interactive runs only)`,
+						"info",
+					);
+				} else {
+					const cfg = loadConfig(dir);
+					const last = loadProjectMemState(dir).lastDreamAt;
+					ctx.ui.notify(
+						`memory: auto-dream is ${cfg.autoDream ? "ON" : "OFF"} — gate: >= ${cfg.autoDreamMinSessions} sessions in >= ${cfg.autoDreamMinHours}h since the last dream${last ? ` (${last})` : " (never dreamed)"}. /mem auto-dream on|off`,
+						"info",
+					);
 				}
 				return;
 			}
