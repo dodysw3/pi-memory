@@ -28,7 +28,10 @@
  *   - before_agent_start injects a <memory> prompt section, snapshotted once
  *     per session so the system prompt stays byte-stable across turns
  *     (provider prefix-cache friendly); writes during a session are visible
- *     via tool history and the memory tool, not by re-rendering
+ *     via tool history and the memory tool, not by re-rendering. Injection,
+ *     recall, `recent`, and /mem last show only the newest journal line per
+ *     fact file, so revision churn ("(updated) …") never duplicates a fact in
+ *     view; log.jsonl itself stays append-only
  *   - the `memory` tool records, searches, and deletes memory. `forget` removes
  *     an exact fact file or the best query matches (file + journal + index).
  *     `recall` is token-scored
@@ -296,6 +299,27 @@ function readLog(dir: string): MemoryEntry[] {
 		}
 	}
 	return out;
+}
+
+/**
+ * Display-time dedupe: collapse journal churn by keeping only the newest line
+ * per fact file (entries without a `file` pointer key on exact text). Write
+ * paths journal every change of a file separately ("(updated) …" revisions,
+ * dream consolidations), so without this the injection window, recall, and
+ * /mem last fill up with superseded variants of the same fact. The journal
+ * itself stays append-only — dedupe never rewrites log.jsonl.
+ */
+function dedupeByFile(entries: MemoryEntry[]): MemoryEntry[] {
+	const seen = new Set<string>();
+	const out: MemoryEntry[] = [];
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const e = entries[i];
+		const key = e.file ? `f:${e.file}` : `t:${e.text}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(e);
+	}
+	return out.reverse();
 }
 
 function appendLog(dir: string, entry: MemoryEntry): void {
@@ -926,7 +950,7 @@ function existingMemoryContext(dir: string): string {
 		const lines = readFileSync(md, "utf8").split("\n").filter((l) => l.trim());
 		if (lines.length > 0) parts.push(`MEMORY.md (tail):\n${lines.slice(-40).join("\n")}`);
 	}
-	const log = readLog(dir).slice(-12);
+	const log = dedupeByFile(readLog(dir)).slice(-12);
 	if (log.length > 0) {
 		parts.push(`Recent log entries:\n${log.map((e) => `- [${e.tag}] ${truncate(e.text, 200)}`).join("\n")}`);
 	}
@@ -1860,7 +1884,7 @@ export default function piMemory(pi: ExtensionAPI) {
 		const sid = ctx.sessionManager.getSessionId();
 		let section = sectionCache.get(sid);
 		if (!sectionCache.has(sid)) {
-			const built = buildSection(readLog(dir), projectLabel(ctx.cwd), loadConfig(dir).injectBudgetChars);
+			const built = buildSection(dedupeByFile(readLog(dir)), projectLabel(ctx.cwd), loadConfig(dir).injectBudgetChars);
 			section = built.text;
 			// Entries visible in the prompt count as surfaced, so later recalls
 			// rank them last and push into older history instead of repeating.
@@ -2035,7 +2059,7 @@ export default function piMemory(pi: ExtensionAPI) {
 				};
 			}
 
-			const entries = readLog(dir);
+			const entries = dedupeByFile(readLog(dir));
 			const sid = ctx.sessionManager.getSessionId();
 
 			if (params.action === "recall" && params.query) {
@@ -2156,7 +2180,7 @@ export default function piMemory(pi: ExtensionAPI) {
 				);
 				return;
 			}
-			const entries = readLog(dir);
+			const entries = dedupeByFile(readLog(dir));
 			const n = Number(rawN) || 10;
 			const recent = entries.slice(-n).reverse();
 			const lines = recent.map((e) => formatEntryLine(e, 90));
