@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+- Dream → synthesizer (Claude Code Auto Dream parity, extended): `/mem dream`
+  now also **gathers recent signal** — the subagent gets the newest pi session
+  transcripts (`.pi/agent/sessions/<project>/*.jsonl`, listed newest-first in
+  its prompt) and greps them narrowly to recover durable facts the extractor
+  missed and to synthesize across sessions. It reconciles facts against
+  `AGENTS.md` (maintained doc wins for procedures; a newer contradicting fact
+  is annotated "verify which is current" and surfaced in the summary, never
+  silently resolved), and may run ≤3 bounded verification checks (path exists /
+  one narrow grep) for high-value facts instead of a blanket no-verification ban.
+- **Auto-dream** (default on, interactive runs only): fires once
+  `autoDreamMinSessions` (5) sessions have settled in `autoDreamMinHours` (24)
+  since the last dream — Claude Code's gating. `/mem auto-dream on|off`
+  toggles; `lastDreamAt` in `state.json` drives the gate. Headless/print runs
+  stay fast (manual `/mem dream` still works there).
+- Dream robustness: `.dream.lock` now checks holder-pid liveness (a fresh lock
+  whose pid is dead is taken over; ts-only expiry is the fallback), and a
+  failed dream pass **rolls the store back** to its pre-dream snapshot instead
+  of leaving half-consolidated files (or leaking the lock).
+- Fact body structure (extraction + dream prompts): fact, then `**Why:**` and
+  `**How to apply:**` lines when they add something — the why is what lets a
+  future session judge edge cases. `description` tightened to a ≤150-char
+  one-line hook (the `MEMORY.md` index is rebuilt from these), and the index
+  itself is capped at 200 pointers (newest kept, overflow noted) so it stays a
+  scannable index, not a dump.
+- Injected `<memory>` section carries the staleness policy: entries are
+  point-in-time context — verify anything naming a file/flag/command, trust
+  current observation on conflict, and update or remove the stale entry.
+
 - Display-time journal dedupe: injection (`buildSection`), the extraction
   context, `recall`, `recent`, and `/mem last` now show only the newest
   journal line per fact file (journal-only entries key on exact text), so
