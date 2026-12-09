@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+- Display-time journal dedupe: injection (`buildSection`), the extraction
+  context, `recall`, `recent`, and `/mem last` now show only the newest
+  journal line per fact file (journal-only entries key on exact text), so
+  revision churn ("(updated) …", "(consolidated) …") no longer duplicates a
+  fact in the injected `<memory>` section or floods recall results. The
+  journal itself stays append-only — nothing in `log.jsonl` is rewritten.
+  Dedupe happens inside the once-per-session section snapshot, so the
+  system prompt remains byte-stable across turns (prefix-cache friendly).
+
 ## [1.3.0] - 2026-12-09
 
 - `/mem zcode promote [all|<query>|1,4,7-9]`: turn imported ZCode copies
