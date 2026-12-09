@@ -10,7 +10,7 @@ switches — stored as plain files inside the project you are working in.
 ├── memories/      one fact per .md, YAML frontmatter (auto-extraction + durable writes)
 ├── MEMORY.md      hand-editable curated notes + auto-managed "## Memory files" index
 ├── config.json    optional tuning
-└── state.json     per-session extraction cursors
+└── state.json     per-session extraction cursors + project state (dream runs, memory snapshots)
 ```
 
 The store is plain files: readable with the extension off, shareable via git if you
@@ -23,7 +23,10 @@ directory.
   `durable: true` promotes it to a fact file + index pointer), `forget` (delete
   an exact fact file or the best query matches — file, journal lines, and index
   pointers), `recall` (token-scored search with per-session query cache,
-  surfaced-entry ranking, and a char budget), `recent`.
+  surfaced-entry ranking, and a char budget), `recent`. Every search view
+  (injection, `recall`, `recent`, `/mem last`) shows only the newest journal
+  line per fact file, so revision churn never duplicates a fact; `log.jsonl`
+  itself stays append-only.
 - **Background auto-extraction** — after each settled run, a tool-equipped subagent
   (read/grep/find/ls over the project + a `write_memory` tool confined to
   `.pi/memory/memories/`, turn-capped) decides what durable facts the conversation
@@ -37,8 +40,9 @@ directory.
   deletes superseded facts. The index and journal are updated host-side afterwards;
   single-flight via an in-process set + `.dream.lock`, and extraction passes skip
   while a dream runs.
-- **Injected `<memory>` section** — recent durable entries in the system prompt,
-  snapshotted once per session so the prompt stays prefix-cache friendly.
+- **Injected `<memory>` section** — recent durable entries in the system prompt
+  (newest journal line per fact file), snapshotted once per session so the
+  prompt stays prefix-cache friendly.
 - **`/mem` commands** — `/mem` (latest entries), `/mem last [n]`, `/mem path`,
   `/mem auto on|off`, `/mem dream [focus]` (consolidate the store),
   `/mem zcode [dir]` (idempotent one-way import from ZCode's
@@ -66,7 +70,7 @@ pi install -l git:github.com/dodysw3/pi-memory
 pi -e git:github.com/dodysw3/pi-memory
 
 # Pinned to a release
-pi install git:github.com/dodysw3/pi-memory@v1.0.0
+pi install git:github.com/dodysw3/pi-memory@v1.3.0
 ```
 
 Installing the package auto-loads the extension; scope it by installing it in personal
