@@ -78,7 +78,7 @@ pi install -l git:github.com/dodysw3/pi-memory
 pi -e git:github.com/dodysw3/pi-memory
 
 # Pinned to a release
-pi install git:github.com/dodysw3/pi-memory@v1.3.0
+pi install git:github.com/dodysw3/pi-memory@v1.4.0
 ```
 
 Installing the package auto-loads the extension; scope it by installing it in personal

@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.4.0] - 2026-12-09
 
 - Dream → synthesizer (Claude Code Auto Dream parity, extended): `/mem dream`
   now also **gathers recent signal** — the subagent gets the newest pi session
