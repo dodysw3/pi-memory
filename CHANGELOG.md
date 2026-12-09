@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.3.0] - 2026-12-09
+
+- `/mem zcode promote [all|<query>|1,4,7-9]`: turn imported ZCode copies
+  (`.pi/memory/zcode-import/*.md`) into one-fact-per-file cards under
+  `memories/` + the `MEMORY.md` index. Import alone still never creates cards.
+- A bare `/mem zcode promote` (or `list`) shows the imported copies with a ✓
+  for those that already have a card, plus promotion hints.
+- Idempotent via a content-hash manifest (`zcode-import/promoted.json`):
+  unchanged copies whose card still exists are skipped; a changed copy
+  overwrites its recorded card instead of creating a `-2` duplicate.
+  Promoted copies get `created`/`source: zcode-import` frontmatter metadata
+  (body untouched). One summary journal entry per run (tool `zcode-promote`);
+  the `MEMORY.md` index is rebuilt host-side.
+
 ## [1.2.0] - 2026-12-08
 
 - `/mem dream [focus]`: manual store consolidation (Claude Code Auto Dream

@@ -42,6 +42,10 @@
  *     this project's log.jsonl + a durable copy under .pi/memory/zcode-import/.
  *     Re-running is idempotent (content-hash manifest); nothing is imported
  *     automatically.
+ *   - /mem zcode promote [all|<query>|1,4,7-9] turns imported copies into
+ *     one-fact-per-file cards under memories/ + MEMORY.md index (import alone
+ *     never creates cards). Bare "promote" lists the copies with their status;
+ *     idempotent via a content-hash manifest in zcode-import/promoted.json.
  *   - /mem dream [focus] consolidates the whole store (Claude Code Auto Dream
  *     parity, manual trigger): a confined subagent merges near-duplicate fact
  *     files, resolves contradictions, and deletes superseded facts; index +
@@ -619,6 +623,175 @@ export function importZcodeStore(opts: {
 	}
 	writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 	return { added, updated, skipped, total: files.length };
+}
+
+// ---------------------------------------------------------------------------
+// ZCode import → memory-card promotion (/mem zcode promote …)
+// ---------------------------------------------------------------------------
+
+/** Promotion bookkeeping: import file basename → content hash at promote time + card location. */
+type PromotedManifest = Record<string, { hash: string; card: string; ts: string }>;
+
+function promotedManifestPath(storeDir: string): string {
+	return join(storeDir, "zcode-import", "promoted.json");
+}
+
+function loadPromotedManifest(storeDir: string): PromotedManifest {
+	try {
+		return JSON.parse(readFileSync(promotedManifestPath(storeDir), "utf8"));
+	} catch {
+		/* first promote */
+	}
+	return {};
+}
+
+/** Imported copies on disk (sorted); non-.md bookkeeping files are excluded. */
+function listZcodeImportFiles(storeDir: string): string[] {
+	const importDir = join(storeDir, "zcode-import");
+	if (!existsSync(importDir)) return [];
+	return readdirSync(importDir, { withFileTypes: true })
+		.filter((ent) => ent.isFile() && ent.name.endsWith(".md"))
+		.map((ent) => join(importDir, ent.name))
+		.sort();
+}
+
+/** Add created/source markers to a copy's frontmatter metadata (idempotent; body untouched). */
+function patchPromotedFrontmatter(raw: string, created: string): string {
+	const m = raw.match(/^(---\r?\n)([\s\S]*?)(\r?\n---)/);
+	if (!m) return raw; // no frontmatter → copy as-is
+	const lines = m[2].split(/\r?\n/);
+	const hasSource = lines.some((l) => /^\s+source:/.test(l));
+	const hasCreated = lines.some((l) => /^\s+created:/.test(l));
+	if (hasSource && hasCreated) return raw;
+	const metaIdx = lines.findIndex((l) => /^metadata:/.test(l));
+	const insert: string[] = [];
+	if (!hasCreated) insert.push(`  created: ${created}`);
+	if (!hasSource) insert.push("  source: zcode-import");
+	if (metaIdx >= 0) lines.splice(metaIdx + 1, 0, ...insert);
+	else lines.push("metadata:", ...insert);
+	return `${m[1]}${lines.join("\n")}${m[3]}${raw.slice(m[0].length)}`;
+}
+
+/** Selection for promote: "all", an index list (1,4,7-9), or a substring query over the copies. */
+export function selectZcodeImports(files: string[], query: string): { selected?: string[]; error?: string } {
+	if (query === "all") return { selected: files };
+	if (/^[\d\s,-]+$/.test(query)) {
+		const idxs = new Set<number>();
+		for (const part of query.split(",")) {
+			const m = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+			if (!m) return { error: `bad selection "${part.trim()}" (use 1,4,7-9)` };
+			const from = Number(m[1]);
+			const to = m[2] ? Number(m[2]) : from;
+			if (from < 1 || to < from || to > files.length) {
+				return { error: `selection "${part.trim()}" out of range 1..${files.length}` };
+			}
+			for (let i = from; i <= to; i++) idxs.add(i);
+		}
+		return { selected: [...idxs].sort((a, b) => a - b).map((i) => files[i - 1]) };
+	}
+	const q = query.toLowerCase();
+	const selected = files.filter((f) => `${basename(f)} ${readFileSync(f, "utf8")}`.toLowerCase().includes(q));
+	if (selected.length === 0) return { error: `no import file matches "${query}"` };
+	return { selected };
+}
+
+/**
+ * Promote imported ZCode copies into one-fact-per-file cards under memories/
+ * (plus the MEMORY.md index). Idempotent: an unchanged copy whose card still
+ * exists is skipped; a changed copy overwrites its recorded card instead of
+ * creating a -2 duplicate. Bookkeeping lives in zcode-import/promoted.json.
+ * One summary journal entry per run (imports already journaled per file).
+ */
+export function promoteZcodeFiles(
+	storeDir: string,
+	files: string[],
+	opts: { project: string; session?: string },
+): { promoted: number; updated: number; skipped: number; cards: number } {
+	const manifest = loadPromotedManifest(storeDir);
+	ensureDir(memoriesDir(storeDir));
+	let promoted = 0;
+	let updated = 0;
+	let skipped = 0;
+	for (const file of files) {
+		const name = basename(file, ".md");
+		const raw = readFileSync(file, "utf8");
+		const hash = createHash("sha256").update(raw).digest("hex");
+		const rec = manifest[name];
+		if (rec?.hash === hash && existsSync(join(storeDir, rec.card))) {
+			skipped++;
+			continue;
+		}
+		let rel: string;
+		if (rec && existsSync(join(storeDir, rec.card))) {
+			rel = rec.card; // content changed → refresh the same card
+		} else {
+			const { title } = parseZcodeMemory(raw, name);
+			const slug = slugify(title, 80, "._-") || name;
+			rel = `memories/${slug}.md`;
+			for (let i = 2; existsSync(join(storeDir, rel)); i++) rel = `memories/${slug}-${i}.md`;
+		}
+		writeFileSync(join(storeDir, rel), patchPromotedFrontmatter(raw, now().slice(0, 10)), "utf8");
+		manifest[name] = { hash, card: rel, ts: now() };
+		if (rec) updated++;
+		else promoted++;
+	}
+	writeFileSync(promotedManifestPath(storeDir), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+	const cards = rebuildMemoryIndex(storeDir);
+	if (promoted + updated > 0) {
+		appendLog(storeDir, {
+			ts: now(),
+			project: opts.project,
+			session: opts.session,
+			tag: "action",
+			text: `promoted ${promoted} new + ${updated} updated zcode-import memories as cards (${cards} cards in memories/, MEMORY.md index rebuilt)`,
+			tool: "zcode-promote",
+		});
+	}
+	return { promoted, updated, skipped, cards };
+}
+
+/** Command side of /mem zcode promote: bare call lists copies + status, else promotes the selection. */
+function runZcodePromote(ctx: ExtensionContext, dir: string, args: string[]): void {
+	const files = listZcodeImportFiles(dir);
+	if (files.length === 0) {
+		ctx.ui.notify("zcode promote: nothing imported yet — run /mem zcode <dir> first", "warning");
+		return;
+	}
+	const manifest = loadPromotedManifest(dir);
+	const query = args.join(" ").trim();
+	if (!query || query === "list") {
+		const lines = files.map((f, i) => {
+			const name = basename(f, ".md");
+			const mem = parseZcodeMemory(readFileSync(f, "utf8"), name);
+			const rec = manifest[name];
+			const status = rec && existsSync(join(dir, rec.card)) ? "✓" : " ";
+			return `[${i + 1}] ${status} ${mem.title} — ${truncate(mem.summary, 90)}`;
+		});
+		const shown = lines.slice(0, 60);
+		const promotedCount = Object.values(manifest).filter((r) => existsSync(join(dir, r.card))).length;
+		ctx.ui.notify(
+			`zcode-import: ${files.length} files, ${promotedCount} promoted to cards\n${shown.join("\n")}` +
+				(lines.length > shown.length ? `\n… ${lines.length - shown.length} more` : "") +
+				`\nPromote: /mem zcode promote all | <query> | 1,4,7-9 (✓ = card exists)`,
+			"info",
+		);
+		return;
+	}
+	const sel = selectZcodeImports(files, query);
+	if (!sel.selected) {
+		ctx.ui.notify(`zcode promote: ${sel.error}`, "warning");
+		return;
+	}
+	const res = promoteZcodeFiles(dir, sel.selected, {
+		project: projectLabel(ctx.cwd),
+		session: ctx.sessionManager.getSessionId(),
+	});
+	refreshStatus(ctx);
+	ctx.ui.notify(
+		`zcode promote: +${res.promoted} new cards, ~${res.updated} updated, ${res.skipped} already current ` +
+			`(${res.cards} cards total, MEMORY.md index rebuilt)`,
+		"info",
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,7 +2099,7 @@ export default function piMemory(pi: ExtensionAPI) {
 
 	pi.registerCommand("mem", {
 		description:
-			"Show this project's durable memory (/mem, /mem last [n], /mem path, /mem zcode [dir], /mem auto [on|off], /mem dream [focus])",
+			"Show this project's durable memory (/mem, /mem last [n], /mem path, /mem zcode [dir], /mem zcode promote [all|query|1,4-9], /mem auto [on|off], /mem dream [focus])",
 		handler: async (args, ctx: ExtensionContext) => {
 			const dir = storeDir(ctx.cwd);
 			const [sub, ...rest] = (args ?? "").trim().split(/\s+/);
@@ -1963,6 +2136,10 @@ export default function piMemory(pi: ExtensionAPI) {
 				return;
 			}
 			if (sub === "zcode") {
+				if (rest[0] === "promote") {
+					runZcodePromote(ctx, dir, rest.slice(1));
+					return;
+				}
 				const resolved = resolveZcodeDir(ctx, dir, rest[0]);
 				if (!resolved) return;
 				const res = importZcodeStore({

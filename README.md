@@ -42,7 +42,9 @@ directory.
 - **`/mem` commands** — `/mem` (latest entries), `/mem last [n]`, `/mem path`,
   `/mem auto on|off`, `/mem dream [focus]` (consolidate the store),
   `/mem zcode [dir]` (idempotent one-way import from ZCode's
-  per-project memory store; nothing is imported automatically).
+  per-project memory store; nothing is imported automatically),
+  `/mem zcode promote [all|<query>|1,4-9]` (turn imported copies into
+  fact cards; idempotent via a content-hash manifest).
 - **Privacy by construction** — extraction never persists secrets/credentials;
   genuine "don't remember this" opt-outs in the transcript are respected, and a
   "forget X" request deletes the matching memory instead of leaving it to
