@@ -39,7 +39,33 @@
  *     entries already surfaced this session last, and caps recall chars per
  *     session — after Claude Code's memdir recall (selector dedup +
  *     MAX_SESSION_BYTES budget) and ZCode's index-once-no-retriever design
- *   - /mem, /mem last [n], /mem path
+ *   - integrity host-side (not prompt-only): write_memory/writeMemoryFile validate
+ *     frontmatter schema (name/description/type; created preserved on update,
+ *     updated stamped) and refuse secret-like content; `remember` with file:
+ *     upserts a fact file in place, supersedes: archives replaced files under
+ *     archive/<stamp>/ instead of deleting them; dream removals are likewise
+ *     archived from the pre-pass snapshot. Explicit forget stays a full purge.
+ *     `/mem audit` reports schema/orphan/secret-like issues in the live store.
+ *   - two-stage fact lifecycle: auto-extraction creates facts as `provisional`
+ *     (unconfirmed, labelled in injection/recall/index, evidence_session stamped
+ *     host-side) queued per session in state.json; an idle-promotion pass flips
+ *     them to `consolidated` once the source session's latest activity is older
+ *     than promotionIdleHours (default 6h, Codex min_rollout_idle_hours analogue).
+ *     pi has no daemon, so eligibility is evaluated at session_start and after
+ *     settled runs (plus manual `/mem promote` to force) — capped per pass by
+ *     promotionMaxPerStartup. Dream writes and explicit memory-tool writes are
+ *     consolidated immediately; legacy files without status count as consolidated.
+ *   - lifecycle closure: journal-only entries (non-durable remember, legacy
+ *     single-shot fallback — which now writes provisional files directly too)
+ *     materialize into fact files at promotion checkpoints, replacing their
+ *     journal lines; usage/feedback persisted per fact (injected/recalled
+ *     counts throttled by construction, memory verify/stale stamps — verify
+ *     promotes provisional, stale excludes from injection and blocks promotion,
+ *     dream archives stale/tracked-unused decay). Store migration v1→v2 is
+ *     lazy + idempotent at promotion checkpoints (or `/mem migrate`): legacy
+ *     fact files untouched (parser defaults), journal-only entries
+ *     materialized, unqueued provisional files queued, no usage fabricated.
+ *   - /mem, /mem last [n], /mem path, /mem audit, /mem migrate, /mem promote
  *   - /mem zcode [dir] imports memories from ZCode's per-project store
  *     (~/.zcode/cli/memories/projects/<slug>-<sha16-of-workspace-path>/) into
  *     this project's log.jsonl + a durable copy under .pi/memory/zcode-import/.
@@ -86,7 +112,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -110,6 +136,12 @@ interface MemoryEntry {
 	tool?: string;
 	/** Pointer to the memories/ file this entry was journaled from (auto-extract + durable writes). */
 	file?: string;
+	/** Fact files this entry superseded (archived by the remember path, never deleted silently). */
+	supersedes?: string[];
+	/** Fact body for scoring/injection richness (attached host-side from the fact file; never journaled). */
+	body?: string;
+	/** Who asserted the fact: user | assistant | tool | conversation (attached from frontmatter). */
+	origin?: string;
 }
 
 interface Config {
@@ -141,6 +173,33 @@ interface Config {
 	autoDreamMinSessions: number;
 	/** Minimum hours since the last dream before auto-dream fires. */
 	autoDreamMinHours: number;
+	/** Idle promotion: flip provisional auto-extracted facts to consolidated once
+	 *  their source session has been idle long enough (evaluated at session_start
+	 *  and after settled runs — pi has no daemon to wake at the deadline). */
+	autoPromote: boolean;
+	/** Minimum idle hours before a pending provisional fact is eligible for promotion (clamped 1–48). */
+	promotionIdleHours: number;
+	/** Max provisional files flipped per promotion pass (Codex max_rollouts_per_startup analogue; clamped 1–128). */
+	promotionMaxPerStartup: number;
+	/** Materialize journal-only entries (non-durable remember, legacy single-shot
+	 *  fallback) into fact files during promotion/migration passes. */
+	materializeJournalOnly: boolean;
+	/** Dream decay window: tracked facts unused this long (and unverified) are
+	 *  suggested for archival by dream. 0 disables. Clamped 0–365. */
+	maxUnusedDays: number;
+	/** Global gate: inject existing memories into sessions at all (per-session
+	 *  `/mem use off` can still disable it for one session). */
+	useMemories: boolean;
+	/** Opt-in cross-project tier: also inject memories from the global store
+	 *  (read-only for extraction; populated by hand/`/mem migrate` checkpoints). */
+	globalMemory: boolean;
+	/** Override for the global memory dir ("" = <agentDir>/memory; relative = cwd-relative). */
+	globalMemoryDir: string;
+	/** Archive retention: prune archive/<stamp> dirs older than this many days
+	 *  at promotion checkpoints. 0 = keep forever. */
+	archiveRetentionDays: number;
+	/** Min tracked uses (injected+recalled) before a fact is proposed for AGENTS.md. */
+	proposalMinUses: number;
 }
 
 const DEFAULT_CONFIG: Config = {
@@ -159,6 +218,16 @@ const DEFAULT_CONFIG: Config = {
 	autoDream: true,
 	autoDreamMinSessions: 5,
 	autoDreamMinHours: 24,
+	autoPromote: true,
+	promotionIdleHours: 6,
+	promotionMaxPerStartup: 16,
+	materializeJournalOnly: true,
+	maxUnusedDays: 90,
+	useMemories: true,
+	globalMemory: false,
+	globalMemoryDir: "",
+	archiveRetentionDays: 0,
+	proposalMinUses: 10,
 };
 
 function projectLabel(cwd: string): string {
@@ -169,6 +238,20 @@ function projectLabel(cwd: string): string {
 /** Memory lives in the current project, never in the agent directory. */
 function storeDir(cwd: string): string {
 	return process.env.PI_MEMORY_DIR?.trim() || join(cwd, ".pi", "memory");
+}
+
+/**
+ * Opt-in cross-project tier (globalMemory): a second store whose facts inject
+ * below project facts in every session. "" = disabled. Relative override is
+ * cwd-relative. Read-only for extraction (extractor writes stay project-local);
+ * populated by hand or by copying fact files/journal, and migration-checked
+ * at session_start like the project store.
+ */
+export function resolveGlobalMemoryDir(ctx: ExtensionContext): string {
+	const cfg = loadConfig(storeDir(ctx.cwd));
+	if (!cfg.globalMemory) return "";
+	const override = cfg.globalMemoryDir?.trim();
+	return override ? (override.startsWith("/") || override.startsWith("~") ? override.replace(/^~/, homedir()) : join(ctx.cwd, override)) : join(getAgentDir(), "memory");
 }
 
 function now(): string {
@@ -237,7 +320,7 @@ export function tokenize(query: string): string[] {
 
 /** Higher = more relevant. Token hits dominate; an exact phrase hit is a bonus. */
 export function scoreEntry(e: MemoryEntry, tokens: string[], phrase: string): number {
-	const hay = `${e.text} ${e.tag}`.toLowerCase();
+	const hay = `${e.text} ${e.tag} ${e.body ?? ""}`.toLowerCase();
 	let score = 0;
 	for (const t of tokens) if (hay.includes(t)) score += t.length >= 4 ? 2 : 1;
 	if (phrase && hay.includes(phrase)) score += 6;
@@ -394,6 +477,12 @@ interface MemoryFileInfo {
 	description: string;
 	type: Tag;
 	created: string;
+	updated: string;
+	source: string;
+	status: string;
+	supersedes: string[];
+	evidenceSession: string;
+	origin: string;
 	body: string;
 }
 
@@ -402,7 +491,233 @@ interface Frontmatter {
 	description: string;
 	type: string;
 	created: string;
+	updated: string;
+	source: string;
+	status: string;
+	supersedes: string[];
+	evidenceSession: string;
+	origin: string;
 	body: string;
+}
+
+// ---------------------------------------------------------------------------
+// Integrity: secret scan, schema normalization, archive-instead-of-delete.
+// Host-side (Codex-style generated-field redaction) rather than prompt-only:
+// a git-shareable store makes one leaked secret or malformed fact permanent.
+// ---------------------------------------------------------------------------
+
+export interface SecretFinding {
+	kind: string;
+	line: number;
+	/** Match prefix only — audit output must never echo the secret itself. */
+	redacted: string;
+}
+
+const SECRET_PATTERNS: { kind: string; source: string; flags: string }[] = [
+	{ kind: "private-key-block", source: "-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----", flags: "g" },
+	{ kind: "aws-access-key-id", source: "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b", flags: "g" },
+	{ kind: "github-token", source: "\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\\b|\\bgithub_pat_[A-Za-z0-9_]{20,}\\b", flags: "g" },
+	{ kind: "api-key(sk-)", source: "\\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\\b", flags: "g" },
+	{ kind: "slack-token", source: "\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b", flags: "g" },
+	{ kind: "google-api-key", source: "\\bAIza[0-9A-Za-z_-]{20,}\\b", flags: "g" },
+	{ kind: "jwt", source: "\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b", flags: "g" },
+	{ kind: "bearer-token", source: "\\bBearer\\s+[A-Za-z0-9._~+/=-]{12,}", flags: "gi" },
+	{
+		kind: "secret-assignment",
+		source:
+			"\\b(?:api[_-]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|secret|password|passwd|credentials?)s?\\s*[:=]\\s*[\"']?(?!<|\\$|\\{|\\.\\.\\.|xxx|your[-_]|example|placeholder|redacted)[^\\s\"']{8,}",
+		flags: "gi",
+	},
+];
+
+/** Deterministic secret-like scan (conservative patterns; placeholders/env refs excluded). */
+export function scanForSecrets(text: string): SecretFinding[] {
+	const out: SecretFinding[] = [];
+	const seen = new Set<string>();
+	const lines = text.split(/\r?\n/);
+	for (let i = 0; i < lines.length; i++) {
+		for (const p of SECRET_PATTERNS) {
+			const re = new RegExp(p.source, p.flags);
+			let m: RegExpExecArray | null;
+			while ((m = re.exec(lines[i])) !== null) {
+				const key = `${i + 1}|${p.kind}|${m[0].slice(0, 4)}`;
+				if (!seen.has(key)) {
+					seen.add(key);
+					out.push({ kind: p.kind, line: i + 1, redacted: `${m[0].slice(0, 4)}•••` });
+				}
+				if (m[0].length === 0) re.lastIndex++;
+			}
+		}
+	}
+	return out;
+}
+
+function secretKinds(text: string): string[] {
+	return [...new Set(scanForSecrets(text).map((f) => f.kind))];
+}
+
+/** YAML frontmatter block (without delimiters), or undefined when absent. */
+function frontmatterBlock(raw: string): string | undefined {
+	const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+	return m?.[1];
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Host-side schema gate for subagent-written fact files: requires a frontmatter
+ * block with name + description and a valid metadata.type, then normalizes
+ * metadata (preserves an existing file's created date, stamps updated, fills
+ * missing created/type/source). Malformed or secret-bearing content is
+ * rejected so the subagent can rewrite it instead of silently degrading
+ * (parser fallbacks would otherwise make the fact invisible in the index).
+ */
+export function normalizeMemoryFileContent(
+	raw: string,
+	opts: {
+		source?: string;
+		existingCreated?: string;
+		/** Host-authoritative status (overrides any submitted one). */
+		status?: string;
+		/** Status of the file being overwritten — preserved when no `status` is given. */
+		preserveStatus?: string;
+		/** Host-stamped evidence (session that produced the fact). */
+		evidenceSession?: string;
+		preserveEvidenceSession?: string;
+		/** Who asserted the fact, when the writer doesn't say (extraction: "conversation"). */
+		originDefault?: string;
+		preserveOrigin?: string;
+	} = {},
+): { ok: true; content: string } | { ok: false; error: string } {
+	const secrets = secretKinds(raw);
+	if (secrets.length) {
+		return { ok: false, error: `secret-like content detected (${secrets.join(", ")}); remove secrets and rewrite — memory files can be shared via git` };
+	}
+	const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(\r?\n[\s\S]*|$)/);
+	if (!m) return { ok: false, error: "missing YAML frontmatter block (--- delimiters required)" };
+	const parsed = parseFrontmatter(raw, "");
+	if (!parsed.name.trim()) return { ok: false, error: "frontmatter missing name: <short-title>" };
+	if (!parsed.description.trim()) return { ok: false, error: "frontmatter missing description: \"<one-line hook>\"" };
+	if (parsed.type && !EXTRACT_TAGS.has(parsed.type)) {
+		return { ok: false, error: `invalid metadata.type "${parsed.type}" (allowed: ${TAGS.join("|")})` };
+	}
+	const lines = m[1].split(/\r?\n/);
+	const today = now().slice(0, 10);
+	let inserted = 0;
+	const metaRange = (): { start: number; end: number } => {
+		const start = lines.findIndex((l) => /^metadata:[ \t]*$/.test(l));
+		if (start < 0) return { start: -1, end: -1 };
+		let end = lines.length;
+		for (let i = start + 1; i < lines.length; i++) {
+			if (/^\S/.test(lines[i])) {
+				end = i;
+				break;
+			}
+		}
+		return { start, end };
+	};
+	const upsertMeta = (key: string, value: string): void => {
+		let { start, end } = metaRange();
+		if (start < 0) {
+			lines.push("metadata:");
+			start = lines.length - 1;
+			end = lines.length;
+		}
+		for (let i = start + 1; i < end; i++) {
+			if (new RegExp(`^\\s+${key}:[ \\t]*`).test(lines[i])) {
+				lines[i] = `  ${key}: ${value}`;
+				return;
+			}
+		}
+		lines.splice(start + 1 + inserted, 0, `  ${key}: ${value}`);
+		inserted++;
+	};
+	upsertMeta("type", parsed.type || "note");
+	upsertMeta("created", opts.existingCreated && ISO_DATE_RE.test(opts.existingCreated) ? opts.existingCreated : ISO_DATE_RE.test(parsed.created) ? parsed.created : today);
+	upsertMeta("updated", today);
+	if (!parsed.source && opts.source) upsertMeta("source", opts.source);
+	const effectiveStatus = opts.status ?? opts.preserveStatus ?? parsed.status;
+	if (effectiveStatus) upsertMeta("status", effectiveStatus);
+	const effectiveEvidence = opts.evidenceSession ?? opts.preserveEvidenceSession ?? parsed.evidenceSession;
+	if (effectiveEvidence) upsertMeta("evidence_session", effectiveEvidence);
+	const effectiveOrigin = opts.preserveOrigin || parsed.origin || opts.originDefault;
+	if (effectiveOrigin) upsertMeta("origin", effectiveOrigin);
+	const suffix = m[2] && !m[2].startsWith("\n") && !m[2].startsWith("\r") ? `\n${m[2]}` : m[2];
+	return { ok: true, content: `---\n${lines.join("\n")}\n---${suffix}` };
+}
+
+function archiveStamp(): string {
+	return now().replace(/[:.]/g, "-");
+}
+
+/**
+ * Copy fact files into archive/<stamp>/memories/ (recovery/audit trail for
+ * superseded or dream-removed facts). Content comes from `contents` when
+ * given (the file may already be deleted — e.g. dream) else from disk.
+ * Returns store-relative archive paths. Never called on the forget path:
+ * user-forgotten content is purged, not archived.
+ */
+export function archiveMemoryFiles(
+	dir: string,
+	relPaths: string[],
+	opts: { contents?: Map<string, string>; stamp?: string } = {},
+): string[] {
+	const stamp = opts.stamp ?? archiveStamp();
+	const archived: string[] = [];
+	for (const rel of [...new Set(relPaths)].sort()) {
+		const base = basename(rel);
+		if (!base.endsWith(".md")) continue;
+		const liveRel = `memories/${base}`;
+		let content = opts.contents?.get(rel) ?? opts.contents?.get(liveRel);
+		if (content === undefined && existsSync(join(dir, liveRel))) content = readFileSync(join(dir, liveRel), "utf8");
+		if (content === undefined) continue;
+		let name = base;
+		let destRel = `archive/${stamp}/memories/${name}`;
+		for (let n = 2; existsSync(join(dir, destRel)) && readFileSync(join(dir, destRel), "utf8") !== content; n++) {
+			name = `${base.slice(0, -3)}-${n}.md`;
+			destRel = `archive/${stamp}/memories/${name}`;
+		}
+		ensureDir(dirname(join(dir, destRel)));
+		writeFileSync(join(dir, destRel), content, "utf8");
+		archived.push(destRel);
+	}
+	return archived;
+}
+
+/** Drop journal lines matching a predicate. Returns lines removed. */
+function removeJournalLinesWhere(dir: string, predicate: (e: MemoryEntry) => boolean): number {
+	const logFile = join(dir, "log.jsonl");
+	if (!existsSync(logFile)) return 0;
+	let removed = 0;
+	const kept = readFileSync(logFile, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.filter((line) => {
+			try {
+				const drop = predicate(JSON.parse(line) as MemoryEntry);
+				if (drop) removed++;
+				return !drop;
+			} catch {
+				return true; // malformed lines are kept as-is
+			}
+		});
+	if (removed > 0) writeFileSync(logFile, kept.length ? `${kept.join("\n")}\n` : "", "utf8");
+	return removed;
+}
+
+/** Drop journal lines pointing at the given memories/ files. Returns lines removed. */
+function removeJournalLinesForFiles(dir: string, files: Set<string>): number {
+	if (files.size === 0) return 0;
+	return removeJournalLinesWhere(dir, (e) => !!(e.file && files.has(e.file)));
+}
+
+/** Resolve a user/agent-supplied fact-file name to a flat memories/ relPath. */
+export function resolveMemoryFileRel(input: string): { relPath: string; base: string } | { error: string } {
+	const clean = input.trim().replace(/^[/\\]+/, "").replace(/^memories\//, "");
+	if (!clean || clean.includes("/") || clean.includes("\\") || !clean.endsWith(".md")) {
+		return { error: `expected a .md file name inside memories/ (e.g. "deploy-target.md"), got "${input}"` };
+	}
+	return { relPath: `memories/${clean}`, base: clean };
 }
 
 /** Parse YAML frontmatter (name, description incl. wrapped continuations, metadata.*, body). */
@@ -411,6 +726,12 @@ function parseFrontmatter(raw: string, fallbackName: string): Frontmatter {
 	let description = "";
 	let type = "";
 	let created = "";
+	let updated = "";
+	let source = "";
+	let status = "";
+	let supersedes: string[] = [];
+	let evidenceSession = "";
+	let origin = "";
 	let body = raw;
 	const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
 	if (m) {
@@ -431,22 +752,41 @@ function parseFrontmatter(raw: string, fallbackName: string): Frontmatter {
 					inDescription = description.length > 0;
 				} else if (inMetadata && kv[1] === "type") type = value;
 				else if (inMetadata && kv[1] === "created") created = value;
+				else if (inMetadata && kv[1] === "updated") updated = value;
+				else if (inMetadata && kv[1] === "source") source = value;
+				else if (inMetadata && kv[1] === "status") status = value;
+				else if (inMetadata && kv[1] === "evidence_session") evidenceSession = value;
+				else if (inMetadata && kv[1] === "origin") origin = value;
+				else if (inMetadata && kv[1] === "supersedes") {
+					supersedes = value
+						.replace(/^\[(.*)\]$/, "$1")
+						.split(",")
+						.map((s) => s.trim().replace(/^["']|["']$/g, ""))
+						.filter(Boolean);
+				}
 			} else if (inDescription && /^\s+\S/.test(line)) {
 				description += ` ${line.trim()}`; // YAML-wrapped description continuation
 			}
 		}
 	}
-	return { name, description, type, created, body: body.trim() };
+	return { name, description, type, created, updated, source, status, supersedes, evidenceSession, origin, body: body.trim() };
 }
 
 /** Parse a pi-memory fact file: frontmatter + body; unknown/missing type falls back to "note". */
 export function parseMemoryFile(raw: string, fallbackName: string): MemoryFileInfo {
 	const fm = parseFrontmatter(raw, fallbackName);
+	const created = fm.created || now().slice(0, 10);
 	return {
 		name: fm.name,
 		description: fm.description,
 		type: (EXTRACT_TAGS.has(fm.type) ? fm.type : "note") as Tag,
-		created: fm.created || now().slice(0, 10),
+		created,
+		updated: fm.updated || created,
+		source: fm.source,
+		status: fm.status,
+		supersedes: fm.supersedes,
+		evidenceSession: fm.evidenceSession,
+		origin: fm.origin,
 		body: fm.body,
 	};
 }
@@ -456,16 +796,109 @@ function loadMemoryFiles(dir: string): { file: string; info: MemoryFileInfo }[] 
 	return listMemoryFiles(dir).map((f) => ({ file: f, info: parseMemoryFile(readFileSync(f, "utf8"), basename(f, ".md")) }));
 }
 
-function buildMemoryFileContent(opts: { title: string; description: string; tag: Tag; body: string; source: string }): string {
+export interface AuditIssue {
+	file: string;
+	kind: string;
+	detail: string;
+}
+
+/**
+ * Integrity audit of the live store (archived/superseded copies excluded):
+ * secret-like content, missing/invalid frontmatter schema, duplicate fact
+ * names, and journal↔file orphans in both directions (a fact file the journal
+ * no longer references is invisible to injection/recall; a journal pointer to
+ * a missing file resurfaces a deleted fact).
+ */
+export function auditMemoryStore(dir: string): { issues: AuditIssue[]; filesChecked: number; journalEntries: number } {
+	const issues: AuditIssue[] = [];
+	const files = listMemoryFiles(dir);
+	const entries = readLog(dir);
+	const referenced = new Set(entries.map((e) => e.file).filter((f): f is string => !!f));
+	const byName = new Map<string, string[]>();
+
+	const scanFile = (rel: string, raw: string): void => {
+		for (const f of scanForSecrets(raw)) {
+			issues.push({ file: rel, kind: "secret-like", detail: `${f.kind} at line ${f.line}: ${f.redacted}` });
+		}
+	};
+
+	for (const file of files) {
+		const rel = `memories/${basename(file)}`;
+		const raw = readFileSync(file, "utf8");
+		const block = frontmatterBlock(raw);
+		if (block === undefined) {
+			issues.push({ file: rel, kind: "missing-frontmatter", detail: "no YAML frontmatter block — index/parser fallbacks apply" });
+		} else {
+			const fm = parseFrontmatter(raw, basename(file, ".md"));
+			if (!/^name:[ \t]*(?:"|')?[ \t]*\S/m.test(block) || /^name:[ \t]*["']["'][ \t]*$/m.test(block)) {
+				issues.push({ file: rel, kind: "missing-name", detail: "frontmatter has no name" });
+			}
+			if (!fm.description.trim()) issues.push({ file: rel, kind: "missing-description", detail: "frontmatter has no description (index shows body fallback)" });
+			if (!fm.type) issues.push({ file: rel, kind: "invalid-type", detail: "missing metadata.type (parser falls back to note)" });
+			else if (!EXTRACT_TAGS.has(fm.type)) issues.push({ file: rel, kind: "invalid-type", detail: `metadata.type "${fm.type}" not in ${TAGS.join("|")}` });
+			if (!fm.created) issues.push({ file: rel, kind: "missing-created", detail: "missing metadata.created (parser falls back to today)" });
+			else if (!ISO_DATE_RE.test(fm.created)) issues.push({ file: rel, kind: "missing-created", detail: `metadata.created "${fm.created}" is not YYYY-MM-DD` });
+			const key = fm.name.trim().toLowerCase();
+			if (key) byName.set(key, [...(byName.get(key) ?? []), rel]);
+		}
+		scanFile(rel, raw);
+		if (!referenced.has(rel)) {
+			issues.push({ file: rel, kind: "orphan-file", detail: "no journal entry references this file — invisible to injection/recall" });
+		}
+	}
+	for (const [name, rels] of byName) {
+		if (rels.length > 1) {
+			for (const rel of rels) issues.push({ file: rel, kind: "duplicate-name", detail: `fact name "${name}" also in ${rels.filter((r) => r !== rel).join(", ")}` });
+		}
+	}
+	for (const rel of [...referenced].sort()) {
+		if (!existsSync(join(dir, rel))) issues.push({ file: rel, kind: "missing-file", detail: "journal references a fact file that does not exist" });
+	}
+	for (const e of entries) {
+		if (!e.file && isMaterializableJournalEntry(e)) {
+			issues.push({
+				file: "log.jsonl",
+				kind: "journal-only",
+				detail: `[${e.tag}] ${truncate(e.text, 90)} — journal-only entry, not yet materialized to a fact file (idle promotion/migration handles it)`,
+			});
+		}
+	}
+	const logFile = join(dir, "log.jsonl");
+	if (existsSync(logFile)) scanFile("log.jsonl", readFileSync(logFile, "utf8"));
+	const mdFile = join(dir, "MEMORY.md");
+	if (existsSync(mdFile)) scanFile("MEMORY.md", readFileSync(mdFile, "utf8"));
+
+	issues.sort((a, b) => a.file.localeCompare(b.file) || a.kind.localeCompare(b.kind) || a.detail.localeCompare(b.detail));
+	return { issues, filesChecked: files.length, journalEntries: entries.length };
+}
+
+function buildMemoryFileContent(opts: {
+	title: string;
+	description: string;
+	tag: Tag;
+	body: string;
+	source: string;
+	created?: string;
+	updated?: string;
+	status?: string;
+	supersedes?: string[];
+	origin?: string;
+}): string {
 	const desc = opts.description.replace(/\r?\n/g, " ").replace(/"/g, '\\"');
+	const title = opts.title.replace(/\s+/g, " ").trim();
+	const today = now().slice(0, 10);
 	return [
 		"---",
-		`name: ${opts.title}`,
+		`name: ${title}`,
 		`description: "${desc}"`,
 		"metadata:",
 		`  type: ${opts.tag}`,
-		`  created: ${now().slice(0, 10)}`,
+		`  created: ${opts.created && ISO_DATE_RE.test(opts.created) ? opts.created : today}`,
+		`  updated: ${opts.updated && ISO_DATE_RE.test(opts.updated) ? opts.updated : today}`,
 		`  source: ${opts.source}`,
+		...(opts.status ? [`  status: ${opts.status}`] : []),
+		...(opts.origin ? [`  origin: ${opts.origin}`] : []),
+		...(opts.supersedes?.length ? [`  supersedes: ${opts.supersedes.join(", ")}`] : []),
 		"---",
 		"",
 		opts.body.trim(),
@@ -473,24 +906,117 @@ function buildMemoryFileContent(opts: { title: string; description: string; tag:
 	].join("\n");
 }
 
-/** Write one fact file under memories/ (collision → -2, -3 … suffix). Returns the store-relative path. */
-function writeMemoryFile(
+/**
+ * Write one fact file under memories/, host-side integrity enforced:
+ * - secret-like content is refused before anything touches disk (incl. supersede archiving);
+ * - `targetFile` updates that file in place (original created date + display name kept);
+ * - corrections to the same title upsert the existing same-name file instead of
+ *   forking a `-2.md` duplicate (genuinely different facts sharing a slug still suffix);
+ * - `supersedes` files are archived under archive/ and removed from memories/
+ *   after the new fact lands (reversible, unlike a forget-purge).
+ */
+export function writeMemoryFile(
 	dir: string,
-	opts: { title: string; description: string; tag: Tag; body: string; source: string },
-): { relPath: string; isNew: boolean } {
+	opts: {
+		title: string;
+		description: string;
+		tag: Tag;
+		body: string;
+		source: string;
+		targetFile?: string;
+		supersedes?: string[];
+		/** Status for NEW files. Defaults to "consolidated": explicit memory-tool writes are confirmed facts, unlike auto-extraction. */
+		status?: string;
+		/** When true, upserting an existing file preserves its status instead of applying `status`
+		 *  (auto-extraction must not downgrade a consolidated fact it merely re-states). */
+		preserveExistingStatus?: boolean;
+		origin?: string;
+	},
+): { relPath: string; isNew: boolean; superseded: string[]; archived: string[]; missingSuperseded: string[] } {
+	const secrets = secretKinds([opts.title, opts.description, opts.body].join("\n"));
+	if (secrets.length) {
+		throw new Error(`refusing to store secret-like content (${secrets.join(", ")}); remove secrets and try again`);
+	}
 	const memDir = memoriesDir(dir);
 	ensureDir(memDir);
-	const content = buildMemoryFileContent(opts);
+
+	const supersededRels: string[] = [];
+	const missingSuperseded: string[] = [];
+	for (const input of opts.supersedes ?? []) {
+		const resolved = resolveMemoryFileRel(input);
+		if ("error" in resolved) throw new Error(`supersedes: ${resolved.error}`);
+		if (existsSync(join(dir, resolved.relPath))) supersededRels.push(resolved.relPath);
+		else missingSuperseded.push(resolved.relPath);
+	}
+
 	const slug = slugify(opts.title) || "memory";
 	let rel = `${slug}.md`;
 	let dest = join(memDir, rel);
-	for (let n = 2; existsSync(dest) && readFileSync(dest, "utf8") !== content; n++) {
-		rel = `${slug}-${n}.md`;
+	let title = opts.title;
+	let created: string | undefined;
+
+	if (opts.targetFile) {
+		const resolved = resolveMemoryFileRel(opts.targetFile);
+		if ("error" in resolved) throw new Error(`file: ${resolved.error}`);
+		rel = resolved.base;
 		dest = join(memDir, rel);
+		if (existsSync(dest)) {
+			const existing = parseMemoryFile(readFileSync(dest, "utf8"), rel.slice(0, -3));
+			created = existing.created;
+			if (existing.name) title = existing.name;
+		}
+	} else if (existsSync(dest)) {
+		const candidate = buildMemoryFileContent({ ...opts, title });
+		if (readFileSync(dest, "utf8") !== candidate) {
+			// Correction to the same fact: upsert the same-name file, keep created.
+			// Prefer the exact slug file itself; only fall back to a name match elsewhere.
+			const destInfo = parseMemoryFile(readFileSync(dest, "utf8"), rel.slice(0, -3));
+			const sameName =
+				slugify(destInfo.name) === slug
+					? { file: dest, info: destInfo }
+					: listMemoryFiles(dir)
+							.map((f) => ({ file: f, info: parseMemoryFile(readFileSync(f, "utf8"), basename(f, ".md")) }))
+							.find(({ info }) => slugify(info.name) === slug);
+			if (sameName) {
+				rel = basename(sameName.file);
+				dest = sameName.file;
+				created = sameName.info.created;
+				title = sameName.info.name || title;
+			} else {
+				for (let n = 2; existsSync(dest) && readFileSync(dest, "utf8") !== candidate; n++) {
+					rel = `${slug}-${n}.md`;
+					dest = join(memDir, rel);
+				}
+			}
+		}
 	}
+
 	const isNew = !existsSync(dest);
+	const newRel = `memories/${rel}`;
+	const toSupersede = [...new Set(supersededRels)].filter((r) => r !== newRel);
+	const existingStatus = !isNew ? parseMemoryFile(readFileSync(dest, "utf8"), rel.slice(0, -3)).status : "";
+	const finalStatus =
+		!isNew && opts.preserveExistingStatus ? existingStatus || "consolidated" : opts.status ?? "consolidated";
+	const content = buildMemoryFileContent({
+		...opts,
+		title,
+		created,
+		status: finalStatus,
+		supersedes: toSupersede.map((r) => basename(r)),
+	});
 	writeFileSync(dest, content, "utf8");
-	return { relPath: `memories/${rel}`, isNew };
+
+	// Supersede after the new fact lands: archive the old content, then remove it
+	// from the live store (the caller drops its journal lines; archive stays auditable).
+	const archived = archiveMemoryFiles(dir, toSupersede);
+	const archivedBases = new Set(archived.map((p) => basename(p)));
+	const superseded: string[] = [];
+	for (const r of toSupersede) {
+		if (!archivedBases.has(basename(r))) continue; // nothing archived (vanished) → leave disk alone
+		unlinkSync(join(dir, r));
+		superseded.push(r);
+	}
+	return { relPath: newRel, isNew, superseded, archived, missingSuperseded };
 }
 
 function ensureMemoryMd(dir: string): string {
@@ -507,8 +1033,140 @@ function ensureMemoryMd(dir: string): string {
 	return readFileSync(file, "utf8");
 }
 
+/**
+ * Attach fact-file bodies/origins to journal entries and synthesize entries
+ * for fact files with no journal pointer (e.g. after log rotation or manual
+ * placement). Makes body text (incl. **Why:** lines) searchable in recall and
+ * injectable — previously only the ≤150-char journal description was visible.
+ * Forgotten/archived facts are absent because their files are gone.
+ */
+export function entriesWithBodies(dir: string, journalEntries: MemoryEntry[]): MemoryEntry[] {
+	const infos = new Map(loadMemoryFiles(dir).map(({ file, info }) => [`memories/${basename(file)}`, info]));
+	const mapped = journalEntries.map((e) => {
+		const info = e.file ? infos.get(e.file) : undefined;
+		return info ? { ...e, body: info.body, origin: info.origin || e.origin } : e;
+	});
+	const referenced = new Set(journalEntries.map((e) => e.file).filter(Boolean));
+	const synthetics: MemoryEntry[] = [];
+	for (const [rel, info] of infos) {
+		if (referenced.has(rel)) continue;
+		synthetics.push({
+			ts: `${info.updated}T00:00:00.000Z`,
+			project: projectLabel(dir),
+			tag: info.type,
+			text: info.description || truncate(info.body, 200),
+			tool: "memory-files",
+			file: rel,
+			body: info.body,
+			origin: info.origin || undefined,
+		});
+	}
+	return [...mapped, ...synthetics];
+}
+
+/** Origin authority rank for quota/score tie-breaking (lower = asserted more directly). */
+export function originRank(origin: string | undefined): number {
+	switch ((origin ?? "").toLowerCase()) {
+		case "user":
+			return 0;
+		case "conversation":
+		case "":
+			return 1;
+		case "assistant":
+			return 2;
+		case "tool":
+			return 3;
+		default:
+			return 2;
+	}
+}
+
 /** Index cap (Claude Code: MEMORY.md stays under 200 lines — an index, not a dump). */
 const MEMORY_INDEX_MAX_LINES = 200;
+
+/** Why-line of a fact body, if present (the reason that prevents blind rule-following). */
+export function factWhy(body: string): string | undefined {
+	return body.match(/\*\*Why:\*\*\s*(.+)/)?.[1]?.trim() || undefined;
+}
+
+/**
+ * DIGEST.md: auto-generated one-line-per-fact digest of consolidated,
+ * non-stale facts (newest-updated first, capped) with Why lines — the
+ * human-readable summary layer. Regenerated host-side on every index rebuild;
+ * injection itself is body-aware (see buildSection), this file is for review.
+ */
+export function writeDigestFile(
+	dir: string,
+	all: { file: string; info: MemoryFileInfo }[] = loadMemoryFiles(dir),
+): number {
+	const usage = loadUsageMap(dir);
+	const rows = all
+		.filter(({ file, info }) => info.status !== "provisional" && !usage.get(`memories/${basename(file)}`)?.stale)
+		.sort((a, b) => b.info.updated.localeCompare(a.info.updated) || a.file.localeCompare(b.file))
+		.slice(0, 50);
+	const lines = rows.map(({ file, info }) => {
+		const why = factWhy(info.body);
+		return `- [${info.updated} ${info.type}] ${info.name} — ${truncate(info.description || info.body.slice(0, 160), 160)}${why ? ` Why: ${truncate(why, 160)}` : ""} (\`memories/${basename(file)}\`)`;
+	});
+	const content = [
+		"# Memory digest (auto-generated — do not edit)",
+		"",
+		"Consolidated, non-stale facts, newest-updated first. Provisional and stale facts excluded; full bodies in memories/.",
+		"",
+		...(lines.length ? lines : ["_(no consolidated facts yet)_"]),
+		"",
+	].join("\n");
+	ensureDir(dir);
+	writeFileSync(join(dir, "DIGEST.md"), content, "utf8");
+	return rows.length;
+}
+
+/**
+ * proposals.md: human-review queue generated host-side on every index rebuild.
+ * (a) AGENTS.md contradictions dream annotated ("contradicts AGENTS.md …") —
+ * reconcile by editing AGENTS.md or the fact; (b) stable, frequently-used
+ * consolidated facts (tracked uses ≥ proposalMinUses) that have earned
+ * promotion to AGENTS.md project guidance. Nothing is applied automatically.
+ */
+export function generateProposals(
+	dir: string,
+	all: { file: string; info: MemoryFileInfo }[] = loadMemoryFiles(dir),
+): { contradictions: number; candidates: number } {
+	const cfg = loadConfig(dir);
+	const minUses = clampInt(cfg.proposalMinUses, 10, 1, 100000);
+	const usage = loadUsageMap(dir);
+	const contradictions: string[] = [];
+	const candidates: { rel: string; name: string; uses: number }[] = [];
+	for (const { file, info } of all) {
+		const rel = `memories/${basename(file)}`;
+		if (/contradicts AGENTS\.md/i.test(info.body)) {
+			contradictions.push(`- [ ] \`${basename(file)}\` (${info.name}) — body says it contradicts AGENTS.md; decide which is current, then fix AGENTS.md or the fact and remove the annotation.`);
+		}
+		const rec = usage.get(rel);
+		const uses = (rec?.injected ?? 0) + (rec?.recalled ?? 0);
+		if (rec && !rec.stale && info.status !== "provisional" && uses >= minUses) {
+			candidates.push({ rel, name: info.name, uses });
+		}
+	}
+	candidates.sort((a, b) => b.uses - a.uses);
+	const lines = [
+		"# Memory proposals (auto-generated — review freely, nothing applied automatically)",
+		"",
+		"## Reconcile against AGENTS.md",
+		"",
+		...(contradictions.length ? contradictions : ["_(none)_"]),
+		"",
+		`## Promote to AGENTS.md (consolidated, ≥${minUses} tracked uses)`,
+		"",
+		...(candidates.length
+			? candidates.slice(0, 20).map((c) => `- [ ] \`${c.rel}\` (${c.name}) — used ×${c.uses}; if this is now a standing project rule, codify it in AGENTS.md and forget the memory.`)
+			: ["_(none yet)_"]),
+		"",
+	];
+	ensureDir(dir);
+	writeFileSync(join(dir, "proposals.md"), lines.join("\n"), "utf8");
+	return { contradictions: contradictions.length, candidates: Math.min(candidates.length, 20) };
+}
 
 /** Regenerate the auto-managed index section of MEMORY.md from memories/ on disk. Curated content above the heading is never touched. Capped at MEMORY_INDEX_MAX_LINES pointers (newest kept) so the index stays a scannable hook list, not a dump. */
 function rebuildMemoryIndex(dir: string): number {
@@ -523,7 +1181,7 @@ function rebuildMemoryIndex(dir: string): number {
 	const lines = kept
 		.sort((a, b) => a.file.localeCompare(b.file))
 		.map(({ file, info }) =>
-			`- [${info.name}](memories/${basename(file)}) — ${truncate(info.description || info.body.slice(0, 160), 160)} \`${info.type}\` (${info.created})`,
+			`- [${info.name}](memories/${basename(file)}) — ${truncate(info.description || info.body.slice(0, 160), 160)} \`${info.type}\`${info.status === "provisional" ? " (provisional)" : ""} (${info.created})`,
 		);
 	if (omitted > 0) lines.push(`- … ${omitted} older file(s) not indexed (cap: ${MEMORY_INDEX_MAX_LINES} lines) — grep .pi/memory/memories/ for them.`);
 	const section = [
@@ -534,6 +1192,9 @@ function rebuildMemoryIndex(dir: string): number {
 		...lines,
 	].join("\n");
 	writeFileSync(join(dir, "MEMORY.md"), `${head}\n${section}\n`, "utf8");
+	// Derived artifacts stay in step with the index (digest + proposals queue).
+	writeDigestFile(dir, all);
+	generateProposals(dir, all);
 	return all.length;
 }
 
@@ -542,7 +1203,10 @@ function memoryFileManifest(dir: string): string {
 	const files = loadMemoryFiles(dir);
 	if (files.length === 0) return "(no memory files yet)";
 	return files
-		.map(({ file, info }) => `- ${basename(file)} — ${truncate(info.description || info.body.slice(0, 120), 120)} [${info.type}]`)
+		.map(
+			({ file, info }) =>
+				`- ${basename(file)} — ${truncate(info.description || info.body.slice(0, 120), 120)} [${info.type}${info.status === "provisional" ? " provisional" : ""}${info.origin && info.origin !== "conversation" ? ` origin:${info.origin}` : ""}]`,
+		)
 		.join("\n");
 }
 
@@ -871,18 +1535,48 @@ interface ExtractCursor {
 	lastLeafId?: string;
 	failures: number;
 	disabled: boolean;
+	/** ISO time before which extraction passes are deferred (failure backoff). */
+	nextRetryAt?: string;
 }
 
-const extractStates = new Map<string, { cursor: ExtractCursor; memoryUsed: boolean }>();
+/** Per-session memory controls (`/mem use`, `/mem learn`); default both on. */
+export interface SessionMemPrefs {
+	useMemories?: boolean;
+	learnMemories?: boolean;
+}
 
-function sessionState(dir: string, sessionId: string): { cursor: ExtractCursor; memoryUsed: boolean } {
+const SESSION_PREFS_KEY = "__session_prefs__";
+
+const extractStates = new Map<string, { cursor: ExtractCursor; memoryUsed: boolean; prefs: SessionMemPrefs }>();
+
+function sessionState(dir: string, sessionId: string): { cursor: ExtractCursor; memoryUsed: boolean; prefs: SessionMemPrefs } {
 	let st = extractStates.get(sessionId);
 	if (!st) {
-		const cursors = readStateJson(dir) as Record<string, ExtractCursor>;
-		st = { cursor: cursors[sessionId] ?? { failures: 0, disabled: false }, memoryUsed: false };
+		const all = readStateJson(dir);
+		const cursors = all as Record<string, ExtractCursor>;
+		const prefsRecord = (all[SESSION_PREFS_KEY] ?? {}) as Record<string, SessionMemPrefs>;
+		st = {
+			cursor: cursors[sessionId] ?? { failures: 0, disabled: false },
+			memoryUsed: false,
+			prefs: prefsRecord[sessionId] ?? {},
+		};
 		extractStates.set(sessionId, st);
 	}
 	return st;
+}
+
+export function loadSessionPrefs(dir: string, sessionId: string): SessionMemPrefs {
+	const record = (readStateJson(dir)[SESSION_PREFS_KEY] ?? {}) as Record<string, SessionMemPrefs>;
+	return record[sessionId] ?? {};
+}
+
+function persistSessionPrefs(dir: string, sessionId: string, prefs: SessionMemPrefs): void {
+	const all = readStateJson(dir);
+	const record = (all[SESSION_PREFS_KEY] ?? {}) as Record<string, SessionMemPrefs>;
+	record[sessionId] = prefs;
+	all[SESSION_PREFS_KEY] = record;
+	ensureDir(dir);
+	writeFileSync(join(dir, "state.json"), `${JSON.stringify(all, null, 2)}\n`, "utf8");
 }
 
 function persistCursor(dir: string, sessionId: string, st: { cursor: ExtractCursor }): void {
@@ -895,6 +1589,27 @@ function persistCursor(dir: string, sessionId: string, st: { cursor: ExtractCurs
 /** Project-level (cross-session) state lives under a reserved state.json key. */
 const PROJECT_STATE_KEY = "__project__";
 
+interface PendingPromotion {
+	/** Session whose extraction produced these provisional facts. */
+	sessionId: string;
+	/** ISO time the extraction pass completed (the session's last activity, approx.). */
+	extractedAt: string;
+	/** memories/ relPaths awaiting idle promotion provisional → consolidated. */
+	files: string[];
+}
+
+/** Current on-disk store layout version. Absent in state.json = legacy v1
+ *  (pre-integrity stores); migrateStore upgrades lazily through MIGRATION_STEPS. */
+const STORE_VERSION = 3;
+
+export interface UsageRecord {
+	lastUsedAt: string;
+	injected?: number;
+	recalled?: number;
+	verifiedAt?: string;
+	stale?: boolean;
+}
+
 interface ProjectMemState {
 	/** Hash snapshot of memories/ after the last pass / known external write. A
 	 *  differing snapshot means something OTHER than a pass wrote → skip the next
@@ -902,6 +1617,14 @@ interface ProjectMemState {
 	memSnapshot?: Record<string, string>;
 	/** ISO timestamp of the last completed /mem dream (observability; future auto-gating). */
 	lastDreamAt?: string;
+	/** Provisional facts awaiting idle promotion, persisted so the queue survives
+	 *  process exit (pi has no daemon; promotion is evaluated at session_start). */
+	pendingPromotions?: PendingPromotion[];
+	/** Store layout version (see STORE_VERSION). */
+	storeVersion?: number;
+	/** Per-fact usage/feedback keyed by memories/ relPath. Absence of a record
+	 *  means "unknown" (legacy facts) — never treated as "unused". */
+	usage?: Record<string, UsageRecord>;
 }
 
 function readStateJson(dir: string): Record<string, unknown> {
@@ -933,6 +1656,347 @@ function saveProjectMemSnapshot(dir: string, snapshot: Map<string, string>): voi
 
 function recordDreamAt(dir: string): void {
 	patchProjectState(dir, { lastDreamAt: now() });
+}
+
+/** Merge newly-extracted provisional files into the persisted promotion queue (per session; latest activity wins). */
+export function recordPendingPromotions(dir: string, records: PendingPromotion[]): void {
+	if (!records.length) return;
+	const bySession = new Map<string, PendingPromotion>();
+	for (const r of loadProjectMemState(dir).pendingPromotions ?? []) bySession.set(r.sessionId, { ...r, files: [...r.files] });
+	for (const r of records) {
+		const prev = bySession.get(r.sessionId);
+		if (!prev) bySession.set(r.sessionId, { sessionId: r.sessionId, extractedAt: r.extractedAt, files: [...new Set(r.files)] });
+		else {
+			prev.files = [...new Set([...prev.files, ...r.files])];
+			if (r.extractedAt > prev.extractedAt) prev.extractedAt = r.extractedAt;
+		}
+	}
+	patchProjectState(dir, { pendingPromotions: [...bySession.values()] });
+}
+
+/** Drop files from the promotion queue (dream consolidated/archived them; forget purged them). */
+function prunePendingPromotions(dir: string, files: Set<string>): void {
+	if (!files.size) return;
+	const pending = loadProjectMemState(dir).pendingPromotions ?? [];
+	if (!pending.length) return;
+	const kept = pending
+		.map((r) => ({ ...r, files: r.files.filter((f) => !files.has(f)) }))
+		.filter((r) => r.files.length > 0);
+	if (kept.length !== pending.length || kept.some((r, i) => r.files.length !== pending[i].files.length)) {
+		patchProjectState(dir, { pendingPromotions: kept });
+	}
+}
+
+function pendingPromotionCount(dir: string): number {
+	return (loadProjectMemState(dir).pendingPromotions ?? []).reduce((n, r) => n + r.files.length, 0);
+}
+
+/** Usage/feedback map for live fact files (state.json `usage`). */
+export function loadUsageMap(dir: string): Map<string, UsageRecord> {
+	const raw = loadProjectMemState(dir).usage ?? {};
+	const out = new Map<string, UsageRecord>();
+	for (const [rel, rec] of Object.entries(raw)) {
+		if (rec && typeof rec === "object" && typeof (rec as UsageRecord).lastUsedAt === "string") out.set(rel, rec as UsageRecord);
+	}
+	return out;
+}
+
+/**
+ * Record one use of each file. Callers are naturally throttled: injection is
+ * recorded once per session (section snapshot), recall once per executed
+ * query. `verified` stamps verification and clears stale; `stale` marks the
+ * fact wrong (excluded from injection, demoted in recall, dream archives it).
+ */
+export function recordUsage(dir: string, files: string[], kind: "injected" | "recalled" | "verified" | "stale"): void {
+	const uniq = [...new Set(files)].filter((f) => f.startsWith("memories/"));
+	if (!uniq.length) return;
+	const usage = loadProjectMemState(dir).usage ?? {};
+	const ts = now();
+	for (const rel of uniq) {
+		const rec: UsageRecord = { ...(usage[rel] ?? { lastUsedAt: ts }), lastUsedAt: ts };
+		if (kind === "injected") rec.injected = (rec.injected ?? 0) + 1;
+		else if (kind === "recalled") rec.recalled = (rec.recalled ?? 0) + 1;
+		else if (kind === "verified") {
+			rec.verifiedAt = ts;
+			rec.stale = false;
+		} else rec.stale = true;
+		usage[rel] = rec;
+	}
+	patchProjectState(dir, { usage });
+}
+
+/** Drop usage records for purged files so the map doesn't accumulate orphans. */
+function removeUsageForFiles(dir: string, files: Set<string>): void {
+	if (!files.size) return;
+	const usage = loadProjectMemState(dir).usage;
+	if (!usage) return;
+	let changed = false;
+	for (const f of files) if (f in usage) {
+		delete usage[f];
+		changed = true;
+	}
+	if (changed) patchProjectState(dir, { usage });
+}
+
+/** One-line-per-tracked-fact usage summary for the dream prompt (tracked facts only). */
+export function usageSummary(dir: string, maxUnusedDays: number): string {
+	const usage = loadUsageMap(dir);
+	const liveRows: { rel: string; rec: UsageRecord }[] = [];
+	for (const [rel, rec] of usage) {
+		const abs = join(dir, rel);
+		if (existsSync(abs)) liveRows.push({ rel, rec });
+	}
+	if (!liveRows.length) return "(no usage tracked yet — absence of a record means unknown, not unused)";
+	const cutoff = maxUnusedDays > 0 ? Date.now() - maxUnusedDays * 86400_000 : 0;
+	liveRows.sort(
+		(a, b) =>
+			Number(b.rec.stale ?? false) - Number(a.rec.stale ?? false) ||
+			a.rec.lastUsedAt.localeCompare(b.rec.lastUsedAt),
+	);
+	return liveRows
+		.map(({ rel, rec }) => {
+			const flags = [
+				rec.stale ? "STALE" : "",
+				cutoff && Date.parse(rec.lastUsedAt) < cutoff && !rec.verifiedAt ? `unused >${maxUnusedDays}d, unverified` : "",
+				rec.verifiedAt ? `verified ${rec.verifiedAt.slice(0, 10)}` : "",
+			].filter(Boolean);
+			return `- ${basename(rel)}: last used ${rec.lastUsedAt.slice(0, 10)} (injected ×${rec.injected ?? 0}, recalled ×${rec.recalled ?? 0})${flags.length ? ` [${flags.join("; ")}]` : ""}`;
+		})
+		.join("\n");
+}
+
+/**
+ * Journal entries eligible for materialization into fact files: explicit
+ * `memory remember` writes (no tool tag) and legacy single-shot auto-extract
+ * entries. Everything else with no file pointer is bookkeeping that must stay
+ * journal-only (zcode import/promote summaries, verify/stale stamps).
+ */
+export function isMaterializableJournalEntry(e: MemoryEntry): boolean {
+	return !e.file && (e.tool === undefined || e.tool === "auto-extract");
+}
+
+/**
+ * Turn journal-only entries into fact files and replace their journal lines
+ * with file-backed promotion entries (same tag/text, so injection/recall see
+ * no duplicate). Explicit remembers materialize as consolidated (the agent
+ * already confirmed them); legacy auto-extract entries materialize as
+ * provisional and join the pending queue under their original session/ts.
+ * Secret-like entries are left journal-only for `/mem audit` to surface.
+ */
+export function materializeJournalOnlyEntries(
+	ctx: ExtensionContext,
+	dir: string,
+	opts: { cutoffTs?: number; max?: number } = {},
+): { files: string[]; journalEntriesRemoved: number } {
+	if (!loadConfig(dir).materializeJournalOnly) return { files: [], journalEntriesRemoved: 0 };
+	const latestByKey = new Map<string, MemoryEntry>();
+	for (const e of readLog(dir)) {
+		if (!isMaterializableJournalEntry(e)) continue;
+		if (opts.cutoffTs !== undefined) {
+			const t = Date.parse(e.ts);
+			if (!Number.isFinite(t) || t > opts.cutoffTs) continue;
+		}
+		latestByKey.set(`${e.tag}|${e.text}`, e); // chronological journal — last write wins
+	}
+	const targets = [...latestByKey.values()].sort((a, b) => a.ts.localeCompare(b.ts)).slice(0, opts.max);
+	const files: string[] = [];
+	const pendingRecords: PendingPromotion[] = [];
+	let journalEntriesRemoved = 0;
+	for (const entry of targets) {
+		if (secretKinds(entry.text).length) {
+			debugLog(`materialize: skipping secret-like journal entry (${entry.tag})`);
+			continue;
+		}
+		const provisional = entry.tool === "auto-extract";
+		let res: ReturnType<typeof writeMemoryFile>;
+		try {
+			res = writeMemoryFile(dir, {
+				title: entry.text.replace(/\s+/g, " ").trim().slice(0, 60),
+				description: truncate(entry.text, 200),
+				tag: entry.tag,
+				body: entry.text,
+				source: "journal-materialize",
+				status: provisional ? "provisional" : "consolidated",
+				preserveExistingStatus: provisional,
+				origin: provisional ? "assistant" : undefined,
+			});
+		} catch (err) {
+			debugLog(`materialize: write failed for journal entry: ${String(err)}`);
+			continue;
+		}
+		journalEntriesRemoved += removeJournalLinesWhere(dir, (e) => !e.file && e.tag === entry.tag && e.text === entry.text);
+		appendLog(dir, logEntry(ctx, entry.tag, entry.text, { tool: "promotion", file: res.relPath }));
+		files.push(res.relPath);
+		const abs = join(dir, res.relPath);
+		if (existsSync(abs) && parseMemoryFile(readFileSync(abs, "utf8"), basename(res.relPath, ".md")).status === "provisional") {
+			pendingRecords.push({ sessionId: entry.session ?? "journal-migration", extractedAt: entry.ts, files: [res.relPath] });
+		}
+	}
+	if (pendingRecords.length) recordPendingPromotions(dir, pendingRecords);
+	if (files.length) rebuildMemoryIndex(dir);
+	if (files.length) debugLog(`materialized ${files.length} journal-only entr${files.length === 1 ? "y" : "ies"}: ${files.join(", ")}`);
+	return { files, journalEntriesRemoved };
+}
+
+/**
+ * Lazy store migration v1 → v2 (idempotent, run at promotion checkpoints and
+ * via `/mem migrate`). Existing stores upgrade in place:
+ * - journal-only entries materialize into fact files (see above);
+ * - provisional fact files not yet queued (e.g. written by an earlier
+ *   provisional-aware build) join the pending queue under their evidence
+ *   session / updated date;
+ * - legacy fact files are NOT rewritten: missing `status` reads as
+ *   consolidated, missing `updated` defaults to `created`, and no usage is
+ *   fabricated (absence of a usage record means unknown, not unused);
+ * - `storeVersion` is stamped last, so an interrupted migration simply
+ *   re-runs (materialization is line-replacing and queue merges dedupe).
+ * Downgrade-safe: new frontmatter fields are additive and ignored by older
+ * parsers; journal/files stay plain text throughout.
+ */
+function migrateToV2(ctx: ExtensionContext, dir: string): { materialized: number; provisionalQueued: number; files: string[] } {
+	const mat = materializeJournalOnlyEntries(ctx, dir, {});
+	const queued = new Set((loadProjectMemState(dir).pendingPromotions ?? []).flatMap((r) => r.files));
+	const records: PendingPromotion[] = [];
+	for (const { file, info } of loadMemoryFiles(dir)) {
+		const rel = `memories/${basename(file)}`;
+		if (info.status !== "provisional" || queued.has(rel)) continue;
+		records.push({ sessionId: info.evidenceSession || "legacy", extractedAt: `${info.updated}T00:00:00.000Z`, files: [rel] });
+	}
+	if (records.length) recordPendingPromotions(dir, records);
+	return { materialized: mat.files.length, provisionalQueued: records.length, files: mat.files };
+}
+
+/** v3: derived artifacts exist (DIGEST.md/proposals.md via index rebuild) and the usage map is initialized empty (unknown ≠ unused). */
+function migrateToV3(_ctx: ExtensionContext, dir: string): { materialized: number; provisionalQueued: number; files: string[] } {
+	if (loadProjectMemState(dir).usage === undefined) patchProjectState(dir, { usage: {} });
+	rebuildMemoryIndex(dir);
+	return { materialized: 0, provisionalQueued: 0, files: [] };
+}
+
+/** Ordered migration steps; each stamps storeVersion=step.version after running, so interruptions re-run only the unfinished step. */
+const MIGRATION_STEPS: { version: number; run: (ctx: ExtensionContext, dir: string) => { materialized: number; provisionalQueued: number; files: string[] } }[] = [
+	{ version: 2, run: migrateToV2 },
+	{ version: 3, run: migrateToV3 },
+];
+
+/**
+ * Lazy store migration (idempotent, run at promotion checkpoints and via
+ * `/mem migrate`): applies every MIGRATION_STEPS entry newer than the stamped
+ * version, in order. With `force`, re-runs the rescan-style steps (v2
+ * materialization/queueing) even when already current — new journal-only
+ * entries may have appeared since.
+ */
+export function migrateStore(
+	ctx: ExtensionContext,
+	dir: string,
+	opts: { force?: boolean } = {},
+): { alreadyMigrated: boolean; materialized: number; provisionalQueued: number; storeVersion: number; files: string[] } {
+	const current = loadProjectMemState(dir).storeVersion ?? 1;
+	const wasCurrent = current >= STORE_VERSION;
+	if (wasCurrent && !opts.force) {
+		return { alreadyMigrated: true, materialized: 0, provisionalQueued: 0, storeVersion: current, files: [] };
+	}
+	let materialized = 0;
+	let provisionalQueued = 0;
+	const files: string[] = [];
+	for (const step of MIGRATION_STEPS) {
+		if (step.version <= current) continue;
+		const res = step.run(ctx, dir);
+		materialized += res.materialized;
+		provisionalQueued += res.provisionalQueued;
+		files.push(...res.files);
+		patchProjectState(dir, { storeVersion: step.version });
+		debugLog(`store migrated to v${step.version}: materialized ${res.materialized}, queued ${res.provisionalQueued} provisional`);
+	}
+	// Force on an already-current store still rescans journal-only entries (v2 semantics).
+	if (wasCurrent && opts.force) {
+		const res = migrateToV2(ctx, dir);
+		materialized += res.materialized;
+		provisionalQueued += res.provisionalQueued;
+		files.push(...res.files);
+		patchProjectState(dir, { storeVersion: STORE_VERSION });
+	}
+	return { alreadyMigrated: wasCurrent, materialized, provisionalQueued, storeVersion: STORE_VERSION, files };
+}
+
+/**
+ * Reset the live store (`/mem clear`, confirmed by the caller): snapshot
+ * everything recoverable under archive/<stamp>-pre-clear/ first, then wipe
+ * fact files + journal + derived artifacts and reset project state
+ * (pending queue and usage included). Session cursors/prefs in state.json
+ * belong to other sessions and are preserved.
+ */
+export function clearMemoryStore(dir: string, stamp: string = archiveStamp()): { backupDir: string; filesBackedUp: number } {
+	const backupDir = `archive/${stamp}-pre-clear`;
+	let backedUp = 0;
+	const backup = (rel: string): void => {
+		const src = join(dir, rel);
+		if (!existsSync(src)) return;
+		const dest = join(dir, backupDir, rel);
+		ensureDir(dirname(dest));
+		writeFileSync(dest, readFileSync(src, "utf8"), "utf8");
+		backedUp++;
+	};
+	for (const f of listMemoryFiles(dir)) backup(`memories/${basename(f)}`);
+	backup("log.jsonl");
+	backup("MEMORY.md");
+	for (const f of listMemoryFiles(dir)) unlinkSync(f);
+	for (const rel of ["log.jsonl", "DIGEST.md", "proposals.md"]) {
+		const abs = join(dir, rel);
+		if (existsSync(abs)) unlinkSync(abs);
+	}
+	const all = readStateJson(dir);
+	all[PROJECT_STATE_KEY] = { storeVersion: STORE_VERSION, memSnapshot: {} };
+	ensureDir(dir);
+	writeFileSync(join(dir, "state.json"), `${JSON.stringify(all, null, 2)}\n`, "utf8");
+	rebuildMemoryIndex(dir); // fresh MEMORY.md index + digest + proposals
+	saveProjectMemSnapshot(dir, new Map());
+	return { backupDir, filesBackedUp: backedUp };
+}
+
+/** Prune timestamped archive subdirectories older than retentionDays (0 = keep forever). Host-side at promotion checkpoints. */
+export function pruneArchives(dir: string, retentionDays: number): string[] {
+	if (!retentionDays || retentionDays <= 0) return [];
+	const archiveDir = join(dir, "archive");
+	if (!existsSync(archiveDir)) return [];
+	const cutoff = Date.now() - retentionDays * 86400_000;
+	const removed: string[] = [];
+	for (const ent of readdirSync(archiveDir, { withFileTypes: true })) {
+		if (!ent.isDirectory()) continue;
+		const t = Date.parse(ent.name.slice(0, 10));
+		if (!Number.isFinite(t) || t >= cutoff) continue;
+		rmSync(join(archiveDir, ent.name), { recursive: true, force: true });
+		removed.push(`archive/${ent.name}`);
+	}
+	if (removed.length) debugLog(`pruned ${removed.length} archive dir(s): ${removed.join(", ")}`);
+	return removed;
+}
+
+/**
+ * `/mem audit fix`: structural repairs only — link orphan fact files into the
+ * journal, drop journal pointers to missing files, materialize journal-only
+ * entries. Schema/secret/duplicate issues are reported by audit, never
+ * auto-fixed (they need a human/agent decision).
+ */
+export function repairMemoryStore(
+	ctx: ExtensionContext,
+	dir: string,
+): { orphansLinked: number; missingPointersRemoved: number; materialized: number } {
+	const referenced = new Set(readLog(dir).map((e) => e.file).filter(Boolean));
+	let orphansLinked = 0;
+	for (const { file, info } of loadMemoryFiles(dir)) {
+		const rel = `memories/${basename(file)}`;
+		if (referenced.has(rel)) continue;
+		appendLog(dir, logEntry(ctx, info.type, info.description || truncate(info.body, 200), { tool: "audit-fix", file: rel }));
+		orphansLinked++;
+	}
+	const missingPointersRemoved = removeJournalLinesWhere(dir, (e) => {
+		// Never drop the lines just appended above (their files exist).
+		return !!e.file && !existsSync(join(dir, e.file));
+	});
+	const mat = materializeJournalOnlyEntries(ctx, dir, {});
+	if (orphansLinked || missingPointersRemoved || mat.files.length) rebuildMemoryIndex(dir);
+	return { orphansLinked, missingPointersRemoved, materialized: mat.files.length };
 }
 
 function messageText(message: { content: unknown }): string {
@@ -967,8 +2031,34 @@ function isRealUserMessage(message: { role: string; content: unknown }): boolean
 	return !SYNTHETIC_TEXT_MARKERS.some((marker) => text.startsWith(marker));
 }
 
-function resolveExtractModel(ctx: ExtensionContext, override: string): Model<Api> | undefined {
+/**
+ * Model economics presets usable in autoExtractModel/dreamModel:
+ * "economy" → cheapest-looking available model (mini/flash/haiku/nano…),
+ * "quality" → strongest-looking available model (opus/pro/max/reasoner…).
+ * Heuristic by model id, falling back to the active model when nothing matches.
+ */
+export function pickPresetModel(ctx: ExtensionContext, preset: "economy" | "quality"): Model<Api> | undefined {
+	try {
+		const available = ctx.modelRegistry.getAvailable();
+		if (!available.length) return undefined;
+		const cheap = /(mini|flash|haiku|nano|lite|small|economy)/i;
+		const strong = /(opus|sonnet|pro\b|max\b|reasoner|deepseek-r|o3|o4|gpt-5)/i;
+		if (preset === "economy") {
+			const matches = available.filter((m) => cheap.test(`${m.provider}/${m.id}`));
+			matches.sort((a, b) => a.id.length - b.id.length);
+			return matches[0];
+		}
+		const matches = available.filter((m) => strong.test(`${m.provider}/${m.id}`));
+		matches.sort((a, b) => b.id.length - a.id.length);
+		return matches[0];
+	} catch {
+		return undefined;
+	}
+}
+
+export function resolveExtractModel(ctx: ExtensionContext, override: string): Model<Api> | undefined {
 	const o = (override ?? "").trim();
+	if (o === "economy" || o === "quality") return pickPresetModel(ctx, o) ?? ctx.model;
 	if (o) {
 		const slash = o.indexOf("/");
 		const found =
@@ -995,18 +2085,34 @@ function existingMemoryContext(dir: string): string {
 	return parts.length > 0 ? parts.join("\n\n") : "(no memory yet for this project)";
 }
 
-function buildTranscript(msgs: SessionMsgEntry[], maxMessages: number): string {
+/**
+ * Forward-order transcript window for chunked extraction: take messages from
+ * the front of `msgs` (post-cursor) up to maxMessages / the char budget, and
+ * report how many were consumed so the caller can advance the cursor to
+ * exactly there and loop — a huge single run no longer loses its early
+ * messages to a tail-window truncation.
+ */
+export function buildTranscriptWindow(msgs: SessionMsgEntry[], maxMessages: number): { text: string; consumed: number } {
 	const out: string[] = [];
 	let budget = 16000;
-	for (const m of msgs.slice(-maxMessages).reverse()) {
+	let consumed = 0;
+	for (const m of msgs.slice(0, maxMessages)) {
 		const text = truncate(messageText(m.message), 1200);
-		if (text.length < 3) continue;
+		if (text.length < 3) {
+			consumed++;
+			continue;
+		}
 		const line = `${m.message.role}: ${text}`;
 		if (budget - line.length < 0) break;
 		budget -= line.length;
 		out.push(line);
+		consumed++;
 	}
-	return out.reverse().join("\n\n");
+	return { text: out.join("\n\n"), consumed };
+}
+
+function buildTranscript(msgs: SessionMsgEntry[], maxMessages: number): string {
+	return buildTranscriptWindow(msgs, maxMessages).text;
 }
 
 function parseExtraction(text: string): { tag: Tag; text: string }[] {
@@ -1097,7 +2203,10 @@ const EXTRACT_TIMEOUT_MS = 5 * 60 * 1000;
  * Edit/Write to the memory root). Path traversal and non-.md targets are
  * rejected by the tool itself, not just by prompt instruction.
  */
-function confinedWriteTool(memDir: string): ToolDefinition {
+export function confinedWriteTool(
+	memDir: string,
+	opts: { source?: string; statusNew?: string; forceStatus?: string; evidenceSession?: string; originDefault?: string } = {},
+): ToolDefinition {
 	const parameters = Type.Object({
 		path: Type.String({ description: "File name inside .pi/memory/memories/ (e.g. \"deploy-target.md\"); subpaths allowed." }),
 		content: Type.String({ description: "Complete markdown file content, including the YAML frontmatter." }),
@@ -1118,9 +2227,26 @@ function confinedWriteTool(memDir: string): ToolDefinition {
 			if (!abs.startsWith(base)) return fail("write_memory: path must stay inside .pi/memory/memories/.");
 			if (!abs.endsWith(".md")) return fail("write_memory: only .md files can be written here.");
 			try {
+				// Host-side integrity gate: schema-valid frontmatter (created date of an
+				// existing file is preserved) and no secret-like content reaches disk.
+				// Status is host-authoritative: extraction creates provisional facts
+				// (existing files keep their status); dream writes consolidated.
+				const isExisting = existsSync(abs);
+				const existingFm = isExisting ? parseFrontmatter(readFileSync(abs, "utf8"), "") : undefined;
+				const normalized = normalizeMemoryFileContent(params.content ?? "", {
+					source: opts.source ?? "auto-extract",
+					existingCreated: existingFm?.created || undefined,
+					status: opts.forceStatus ?? (!isExisting ? opts.statusNew : undefined),
+					preserveStatus: !opts.forceStatus && isExisting ? existingFm?.status || "consolidated" : undefined,
+					evidenceSession: !isExisting ? opts.evidenceSession : undefined,
+					preserveEvidenceSession: isExisting ? existingFm?.evidenceSession || undefined : undefined,
+					originDefault: opts.originDefault,
+					preserveOrigin: isExisting ? existingFm?.origin || undefined : undefined,
+				});
+				if (!normalized.ok) return fail(`write_memory: ${normalized.error}.`);
 				ensureDir(dirname(abs));
-				writeFileSync(abs, params.content ?? "", "utf8");
-				return { content: [{ type: "text", text: `Wrote ${basename(abs)} (${(params.content ?? "").length} chars).` }], details: { ok: true } };
+				writeFileSync(abs, normalized.content, "utf8");
+				return { content: [{ type: "text", text: `Wrote ${basename(abs)} (${normalized.content.length} chars).` }], details: { ok: true } };
 			} catch (err) {
 				return fail(`write_memory: ${String(err)}`);
 			}
@@ -1183,6 +2309,7 @@ function subagentSystemPrompt(maxTurns: number): string {
 		"  type: <decision|action|note|context|task>",
 		`  created: ${now().slice(0, 10)} (keep the original date when updating an existing file)`,
 		"  source: auto-extract",
+		"  origin: <user|assistant|tool — who asserted this fact in the transcript; omit if unsure>",
 		"---",
 		"",
 		"<the fact: self-contained, absolute dates, a few sentences max.>",
@@ -1219,13 +2346,48 @@ function subagentSystemPrompt(maxTurns: number): string {
 		"  content (secrets, sensitive or private matters), do not save that content.",
 		"- Fewer, higher-value files beat many marginal ones. Saving nothing is a good answer.",
 		"- Never write outside .pi/memory/memories/.",
+		"- Host validation rejects malformed frontmatter (missing name/description, invalid type) and secret-like content at write_memory — fix the content and rewrite; never work around it.",
+		"- `status` and `evidence_session` are stamped host-side — do not set them yourself. New auto-extracted files start `provisional` (unconfirmed) and are consolidated automatically once their session has been idle; overwriting an existing file keeps its status (dream writes are always consolidated).",
 	].join("\n");
 }
 
 /** Journal extracted facts to log.jsonl and tell the user how many landed. */
 function journalExtracted(ctx: ExtensionContext, dir: string, picked: { tag: Tag; text: string }[]): void {
-	for (const p of picked) appendLog(dir, logEntry(ctx, p.tag, p.text, { tool: "auto-extract" }));
-	notifyAutoExtracted(ctx, picked.length, "entries");
+	// Same host-side secret gate as the subagent path: single-shot output is model
+	// text and must not reach log.jsonl unchecked.
+	const clean = picked.filter((p) => {
+		const secrets = secretKinds(p.text);
+		if (secrets.length) debugLog(`single-shot extraction dropped a secret-like entry (${secrets.join(", ")})`);
+		return secrets.length === 0;
+	});
+	// Write provisional fact files (same lifecycle as the subagent path: queued
+	// for idle promotion, existing consolidated files keep their status) instead
+	// of journal-only entries that dream/promotion could never see.
+	const files: string[] = [];
+	for (const p of clean) {
+		try {
+			const res = writeMemoryFile(dir, {
+				title: p.text.replace(/\s+/g, " ").trim().slice(0, 60),
+				description: truncate(p.text, 200),
+				tag: p.tag,
+				body: p.text,
+				source: "single-shot",
+				status: "provisional",
+				preserveExistingStatus: true,
+				origin: "conversation",
+			});
+			appendLog(dir, logEntry(ctx, p.tag, p.text, { tool: "auto-extract", file: res.relPath }));
+			files.push(res.relPath);
+			const abs = join(dir, res.relPath);
+			if (existsSync(abs) && parseMemoryFile(readFileSync(abs, "utf8"), basename(res.relPath, ".md")).status === "provisional") {
+				recordPendingPromotions(dir, [{ sessionId: ctx.sessionManager.getSessionId(), extractedAt: now(), files: [res.relPath] }]);
+			}
+		} catch (err) {
+			debugLog(`single-shot extraction: fact write failed: ${String(err)}`);
+		}
+	}
+	if (files.length) rebuildMemoryIndex(dir);
+	notifyAutoExtracted(ctx, files.length, "memory files", files);
 }
 
 function notifyAutoExtracted(ctx: ExtensionContext, count: number, noun: "entries" | "memory files", files?: string[]): void {
@@ -1247,18 +2409,23 @@ function notifyAutoExtracted(ctx: ExtensionContext, count: number, noun: "entrie
  * Shared post-pass bookkeeping for subagent passes that write memories/ directly
  * (auto-extract + dream): diff before vs after, journal each changed file, drop
  * journal lines for removed files (a tombstone carrying the content would
- * resurface forgotten material through recall), rebuild the MEMORY.md index, and
+ * resurface removed material through recall), rebuild the MEMORY.md index, and
  * refresh the project-level snapshot so the next auto-extraction pass does not
  * mistake the pass's own writes for a direct edit (ZCode direct-write gate).
+ * Removal semantics differ by pass: a DREAM removal is a consolidation decision
+ * (superseded/merged) — the pre-pass content is archived under archive/ for
+ * recovery/audit before its journal lines are dropped. An AUTO-EXTRACT removal
+ * only happens when the transcript asked to forget — purged, never archived.
  */
-function journalPassChanges(
+export function journalPassChanges(
 	ctx: ExtensionContext,
 	dir: string,
 	before: Map<string, string>,
 	after: Map<string, string>,
 	tool: "auto-extract" | "dream",
 	updatedPrefix: string,
-): { changed: string[]; removed: string[] } {
+	opts?: { beforeContents?: Map<string, string> },
+): { changed: string[]; removed: string[]; archived: string[] } {
 	const changed: string[] = [];
 	for (const [path, hash] of after) {
 		if (before.get(path) !== hash) changed.push(path);
@@ -1280,31 +2447,147 @@ function journalPassChanges(
 	for (const path of removed) {
 		debugLog(`file removed from store: ${path}`);
 	}
+	const archived: string[] = [];
 	if (removed.length > 0) {
-		// Drop the journal lines for deleted files: a tombstone carrying the content
-		// would resurface the forgotten fact through recall (parity with memory forget).
-		const removedSet = new Set(removed);
-		const logFile = join(dir, "log.jsonl");
-		if (existsSync(logFile)) {
-			const kept = readFileSync(logFile, "utf8")
-				.split("\n")
-				.filter(Boolean)
-				.filter((line) => {
-					try {
-						const e = JSON.parse(line) as MemoryEntry;
-						return !(e.file && removedSet.has(e.file));
-					} catch {
-						return true; // malformed lines are kept as-is
-					}
-				});
-			writeFileSync(logFile, kept.length ? `${kept.join("\n")}\n` : "", "utf8");
+		if (tool === "dream") {
+			// Archive from the pre-pass snapshot (files are already deleted by now);
+			// a consolidation mistake stays recoverable from .pi/memory/archive/.
+			archived.push(...archiveMemoryFiles(dir, removed, { contents: opts?.beforeContents }));
+			if (archived.length) debugLog(`dream removed files archived: ${archived.join(", ")}`);
 		}
+		// Drop the journal lines for removed files either way: a tombstone carrying
+		// the content would resurface it through recall (parity with memory forget).
+		removeJournalLinesForFiles(dir, new Set(removed));
 	}
 	// Project-level snapshot AFTER the pass: the next pass only skips if something
 	// OTHER than a pass wrote (cross-session, ZCode direct-memory-write gate).
 	saveProjectMemSnapshot(dir, after);
 	if (changed.length > 0 || removed.length > 0) rebuildMemoryIndex(dir);
-	return { changed, removed };
+	return { changed, removed, archived };
+}
+
+// ---------------------------------------------------------------------------
+// Idle promotion: provisional (auto-extracted) → consolidated.
+// pi is a CLI, not a daemon: nothing wakes at extractedAt+6h while pi is
+// closed. Eligibility is therefore evaluated opportunistically — at every
+// session_start (the common case: pi relaunched after the idle window) and
+// after settled runs in a long-lived session. The persisted pending queue in
+// state.json makes this survive process exit; a pass that finds nothing
+// eligible is a cheap date check. Flipping is pure host-side file metadata
+// (no model call), so it also runs in print/json mode.
+// ---------------------------------------------------------------------------
+
+function clampInt(value: number, fallback: number, min: number, max: number): number {
+	return Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
+}
+
+/** Rewrite one fact file's status host-side (promotion). False when malformed/secret-like (audit surfaces it). */
+export function setMemoryFileStatus(dir: string, relPath: string, status: string): boolean {
+	const abs = join(dir, relPath);
+	if (!existsSync(abs)) return false;
+	const raw = readFileSync(abs, "utf8");
+	const fm = parseFrontmatter(raw, basename(relPath, ".md"));
+	const normalized = normalizeMemoryFileContent(raw, {
+		status,
+		existingCreated: fm.created || undefined,
+		preserveEvidenceSession: fm.evidenceSession || undefined,
+		source: fm.source || undefined,
+	});
+	if (!normalized.ok) {
+		debugLog(`promotion: cannot flip ${relPath}: ${normalized.error}`);
+		return false;
+	}
+	writeFileSync(abs, normalized.content, "utf8");
+	return true;
+}
+
+/**
+ * Promotion pass over the persisted pending queue. A session counts as idle
+ * only when its *latest* recorded activity is older than promotionIdleHours
+ * (an extraction pass settling mid-session must not promote that same
+ * still-running session's earlier files). Flips at most
+ * promotionMaxPerStartup files, oldest sessions first; the rest stay queued
+ * for the next pass. Files no longer provisional (dream/memory-tool handled
+ * them, or they were forgotten) drop out of the queue without a flip.
+ * `force` (/mem promote) skips the idle + autoPromote gates. Returns flips.
+ */
+export function maybePromotePendingPromotions(ctx: ExtensionContext, dir: string, opts: { force?: boolean; quiet?: boolean } = {}): number {
+	const cfg = loadConfig(dir);
+	if (!opts.force && !cfg.autoPromote) return 0;
+	if (dreamingDirs.has(dir)) return 0;
+	if (extractSlots.get(dir)?.running) return 0; // never race an in-flight extraction/dream write
+	const idleHours = clampInt(cfg.promotionIdleHours, 6, 1, 48);
+	const maxFlips = clampInt(cfg.promotionMaxPerStartup, 16, 1, 128);
+	const cutoff = Date.now() - idleHours * 3600_000;
+
+	// Store migration (v1→v2) runs first at this checkpoint: materializes all
+	// legacy journal-only entries and queues unqueued provisional files. Then
+	// aged journal-only entries materialize under the same per-pass cap the
+	// flips below share (force = all ages, otherwise idle-aged only).
+	pruneArchives(dir, clampInt(cfg.archiveRetentionDays, 0, 0, 3650));
+	const migration = migrateStore(ctx, dir);
+	const aged = materializeJournalOnlyEntries(ctx, dir, {
+		cutoffTs: opts.force ? undefined : cutoff,
+		max: maxFlips,
+	});
+	const materializedFiles = [...new Set([...migration.files, ...aged.files])];
+	const flipBudget = Math.max(0, maxFlips - materializedFiles.length);
+	const usage = loadUsageMap(dir);
+
+	const pending = loadProjectMemState(dir).pendingPromotions ?? [];
+	if (!pending.length && !materializedFiles.length) return 0;
+
+	// Group by session: idle = the session's latest activity passed the cutoff.
+	const latestBySession = new Map<string, number>();
+	for (const r of pending) {
+		const t = Date.parse(r.extractedAt);
+		if (Number.isFinite(t)) latestBySession.set(r.sessionId, Math.max(latestBySession.get(r.sessionId) ?? 0, t));
+	}
+
+	const flippedRels: string[] = [];
+	const nextPending: PendingPromotion[] = [];
+	let dirty = false; // any eligible record processed → queue contents changed
+	const ordered = [...pending].sort((a, b) => a.extractedAt.localeCompare(b.extractedAt));
+	for (const record of ordered) {
+		const eligible = opts.force || (latestBySession.get(record.sessionId) ?? 0) <= cutoff;
+		if (!eligible) {
+			nextPending.push(record);
+			continue;
+		}
+		dirty = true;
+		const remaining: string[] = [];
+		for (const rel of record.files) {
+			if (flippedRels.length >= flipBudget) {
+				remaining.push(rel);
+				continue;
+			}
+			const abs = join(dir, rel);
+			if (!existsSync(abs)) continue; // forgotten/archived meanwhile — drop silently
+			if (usage.get(rel)?.stale) continue; // marked stale — dream archives it; never promote
+			const info = parseMemoryFile(readFileSync(abs, "utf8"), basename(rel, ".md"));
+			if (info.status !== "provisional") continue; // already consolidated/dreamed — drop
+			if (!setMemoryFileStatus(dir, rel, "consolidated")) continue; // malformed — drop (audit reports it)
+			flippedRels.push(rel);
+			appendLog(dir, logEntry(ctx, info.type, `(consolidated) ${info.description || truncate(info.body, 200)}`, { tool: "promotion", file: rel }));
+		}
+		if (remaining.length) nextPending.push({ ...record, files: remaining });
+	}
+	if (dirty) patchProjectState(dir, { pendingPromotions: nextPending });
+	if (!flippedRels.length && !materializedFiles.length) return 0;
+	rebuildMemoryIndex(dir);
+	refreshStatus(ctx);
+	debugLog(`promotion pass flipped ${flippedRels.length} file(s): ${flippedRels.join(", ")}; materialized ${materializedFiles.length} journal-only`);
+	if (ctx.hasUI && !opts.quiet) {
+		const parts: string[] = [];
+		if (flippedRels.length) {
+			parts.push(
+				`consolidated ${flippedRels.length} provisional fact(s) from idle sessions (${flippedRels.slice(0, 4).map((f) => basename(f)).join(", ")}${flippedRels.length > 4 ? ", …" : ""})`,
+			);
+		}
+		if (materializedFiles.length) parts.push(`materialized ${materializedFiles.length} journal-only entr${materializedFiles.length === 1 ? "y" : "ies"} into fact files`);
+		ctx.ui.notify(`memory: ${parts.join("; ")}`, "info");
+	}
+	return new Set([...materializedFiles, ...flippedRels]).size;
 }
 
 /**
@@ -1344,7 +2627,15 @@ async function runExtractionSubagent(
 			resourceLoader: loader,
 			sessionManager: SessionManager.inMemory(ctx.cwd),
 			tools: ["read", "grep", "find", "ls", "write_memory", "delete_memory"],
-			customTools: [confinedWriteTool(memDir), confinedDeleteTool(memDir)],
+			customTools: [
+				confinedWriteTool(memDir, {
+					source: "auto-extract",
+					statusNew: "provisional",
+					evidenceSession: ctx.sessionManager.getSessionId(),
+					originDefault: "conversation",
+				}),
+				confinedDeleteTool(memDir),
+			],
 		});
 		session = created.session;
 	} catch (err) {
@@ -1397,6 +2688,14 @@ async function runExtractionSubagent(
 	// the index, refresh the project snapshot (shared with the dream pass).
 	const after = snapshotMemoryFiles(dir);
 	const { changed, removed } = journalPassChanges(ctx, dir, before, after, "auto-extract", "(updated) ");
+	// Queue newly-created provisional facts for idle promotion (persisted across exits).
+	const provisional = changed.filter((rel) => {
+		const abs = join(dir, rel);
+		return existsSync(abs) && parseMemoryFile(readFileSync(abs, "utf8"), basename(rel, ".md")).status === "provisional";
+	});
+	if (provisional.length) {
+		recordPendingPromotions(dir, [{ sessionId: ctx.sessionManager.getSessionId(), extractedAt: now(), files: provisional }]);
+	}
 	if (changed.length > 0 || removed.length > 0) {
 		notifyAutoExtracted(ctx, changed.length, "memory files", changed);
 		if (removed.length > 0 && ctx.hasUI) {
@@ -1513,7 +2812,7 @@ function releaseDreamLock(dir: string): void {
  * subagent never touches MEMORY.md or the journal: the index is rebuilt and
  * the journal is re-written host-side after the pass (journalPassChanges).
  */
-function dreamSystemPrompt(maxTurns: number): string {
+function dreamSystemPrompt(maxTurns: number, maxUnusedDays: number): string {
 	return [
 		"# Memory Consolidation (dream)",
 		"",
@@ -1541,6 +2840,7 @@ function dreamSystemPrompt(maxTurns: number): string {
 		"  type: <decision|action|note|context|task>",
 		`  created: ${now().slice(0, 10)} (keep the ORIGINAL date when merging or updating)`,
 		"  source: dream",
+		"  origin: <keep the original fact's origin when merging/updating>",
 		"---",
 		"",
 		"<the fact: self-contained, absolute dates, a few sentences max.>",
@@ -1589,14 +2889,19 @@ function dreamSystemPrompt(maxTurns: number): string {
 		"- When in doubt, keep: a redundant file is cheaper than a lost fact. For a genuinely",
 		'  ambiguous conflict, keep both but append "verify which is current — contradicts',
 		'  <other file>" to each body and mention it in your summary.',
+		"- Decay (usage block in the user message): facts marked STALE were verified wrong at use time → delete them (host archives). Facts tracked but unused" +
+			(maxUnusedDays > 0 ? ` for >${maxUnusedDays} days with no verification → delete them too, UNLESS the fact reads as a standing decision/constraint or future-dated commitment that simply hasn't been needed yet.` : " decay disabled (maxUnusedDays=0) → never delete for non-use alone.") +
+			" Facts with no usage record are unknown, not unused — judge them on content only. When in doubt, keep.",
 		"- If an earlier dream already consolidated something, leave it alone.",
 		"- Keep one fact per file; kebab-case names; absolute dates.",
 		"- Never write outside .pi/memory/memories/.",
+		"- Host validation rejects malformed frontmatter (missing name/description, invalid type) and secret-like content at write_memory — fix the content and rewrite; never work around it.",
+		"- `status` and `evidence_session` are stamped host-side — do not set them yourself. New auto-extracted files start `provisional` (unconfirmed) and are consolidated automatically once their session has been idle; overwriting an existing file keeps its status (dream writes are always consolidated).",
 	].join("\n");
 }
 
 /** Completion notice for /mem dream (same staleness hint as auto-extraction). */
-function notifyDreamDone(ctx: ExtensionContext, changed: string[], removed: string[]): void {
+function notifyDreamDone(ctx: ExtensionContext, changed: string[], removed: string[], archived: string[] = []): void {
 	refreshStatus(ctx);
 	if (!ctx.hasUI) return;
 	const parts: string[] = [];
@@ -1605,6 +2910,7 @@ function notifyDreamDone(ctx: ExtensionContext, changed: string[], removed: stri
 		parts.push(`consolidated ${changed.length} file(s) (${shown}${changed.length > 4 ? ", …" : ""})`);
 	}
 	if (removed.length > 0) parts.push(`removed ${removed.length} superseded file(s)`);
+	if (archived.length > 0) parts.push(`archived ${archived.length} to .pi/memory/archive/ for recovery`);
 	const stale = sectionCache.has(ctx.sessionManager.getSessionId())
 		? " This session's injected <memory> snapshot predates the dream — use recall or read the files for current contents."
 		: "";
@@ -1741,7 +3047,7 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string, auto 
 		noPromptTemplates: true,
 		noThemes: true,
 		noContextFiles: true,
-		systemPromptOverride: () => dreamSystemPrompt(cfg.dreamMaxTurns),
+		systemPromptOverride: () => dreamSystemPrompt(cfg.dreamMaxTurns, clampInt(cfg.maxUnusedDays, 90, 0, 365)),
 		appendSystemPromptOverride: () => [],
 	});
 	let session: AgentSession;
@@ -1753,7 +3059,7 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string, auto 
 			resourceLoader: loader,
 			sessionManager: SessionManager.inMemory(ctx.cwd),
 			tools: ["read", "grep", "find", "ls", "write_memory", "delete_memory"],
-			customTools: [confinedWriteTool(memDir), confinedDeleteTool(memDir)],
+			customTools: [confinedWriteTool(memDir, { source: "dream", forceStatus: "consolidated" }), confinedDeleteTool(memDir)],
 		});
 		session = created.session;
 	} catch (err) {
@@ -1794,6 +3100,9 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string, auto 
 				"",
 				"## Journal",
 				`.pi/memory/log.jsonl — append-only history (${readLog(dir).length} entries). Grep it when you need provenance; never rewrite it.`,
+				"",
+				"## Usage feedback (tracked facts only — applies the Decay rule)",
+				usageSummary(dir, clampInt(cfg.maxUnusedDays, 90, 0, 365)),
 				...recentSessionBlock(ctx, dir),
 				...(focus ? ["", "## Focus for this dream", focus] : []),
 				"",
@@ -1817,9 +3126,11 @@ async function runDream(ctx: ExtensionContext, dir: string, focus: string, auto 
 		session.dispose();
 	}
 	const after = snapshotMemoryFiles(dir);
-	const { changed, removed } = journalPassChanges(ctx, dir, before, after, "dream", "(consolidated) ");
+	const { changed, removed, archived } = journalPassChanges(ctx, dir, before, after, "dream", "(consolidated) ", { beforeContents });
+	// Dream consolidated/archived everything it touched — those files leave the promotion queue.
+	prunePendingPromotions(dir, new Set([...changed, ...removed]));
 	recordDreamAt(dir);
-	notifyDreamDone(ctx, changed, removed);
+	notifyDreamDone(ctx, changed, removed, archived);
 	releaseDreamLock(dir);
 	dreamingDirs.delete(dir);
 }
@@ -1866,6 +3177,10 @@ async function runAutoExtraction(ctx: ExtensionContext): Promise<void> {
 	const sessionId = ctx.sessionManager.getSessionId();
 	const st = sessionState(dir, sessionId);
 	try {
+		if (st.cursor.nextRetryAt && Date.parse(st.cursor.nextRetryAt) > Date.now()) {
+			debugLog(`extraction deferred by failure backoff until ${st.cursor.nextRetryAt}`);
+			return;
+		}
 		const all = ctx.sessionManager
 			.buildContextEntries()
 			.filter((e) => (e as { type?: string }).type === "message")
@@ -1879,6 +3194,13 @@ async function runAutoExtraction(ctx: ExtensionContext): Promise<void> {
 		const advance = (): void => {
 			st.cursor.lastLeafId = ctx.sessionManager.getLeafId() ?? undefined;
 			st.cursor.failures = 0;
+			st.cursor.nextRetryAt = undefined;
+			persistCursor(dir, sessionId, st);
+		};
+		const advanceTo = (leafId: string | undefined): void => {
+			if (leafId) st.cursor.lastLeafId = leafId;
+			st.cursor.failures = 0;
+			st.cursor.nextRetryAt = undefined;
 			persistCursor(dir, sessionId, st);
 		};
 		const triggered = since.some(
@@ -1890,27 +3212,42 @@ async function runAutoExtraction(ctx: ExtensionContext): Promise<void> {
 		}
 		// ZCode direct-memory-write gate: memories/ changed outside an extraction pass
 		// (hand-edited fact file, durable memory write) → skip this pass; the edits are
-		// now known. Project-level: also catches edits made between sessions.
+		// now known (snapshot refreshed, so the NEXT pass runs normally). Project-level:
+		// also catches edits made between sessions. The cursor deliberately does NOT
+		// advance here: this session's prose is re-offered to the next pass instead of
+		// being discarded forever (dream transcript-grep recovery is only a backstop).
 		const current = snapshotMemoryFiles(dir);
 		if (snapshotsDiffer(loadProjectMemState(dir).memSnapshot, current)) {
-			debugLog("skipping pass: memories/ changed on disk since the last pass (direct write)");
+			debugLog("skipping pass: memories/ changed on disk since the last pass (direct write) — cursor kept for next pass");
 			saveProjectMemSnapshot(dir, current);
-			advance();
-			return;
-		}
-		const transcript = buildTranscript(all, cfg.autoExtractMaxMessages);
-		if (!transcript.trim()) {
-			advance();
 			return;
 		}
 		const model = resolveExtractModel(ctx, cfg.autoExtractModel);
 		if (!model) return;
-		const usedSubagent = await runExtractionSubagent(ctx, dir, transcript, model, cfg.autoExtractMaxTurns);
-		if (!usedSubagent) await runExtractionSingleShot(ctx, dir, transcript, model);
-		advance();
+		// Chunked windows over post-cursor messages: each chunk advances the
+		// cursor to its last consumed message, so a huge single run is fully
+		// covered over successive chunks instead of losing everything before
+		// the tail window. Capped per settled run; leftovers resume next settle.
+		let pending = since;
+		for (let chunk = 0; pending.length && chunk < 16; chunk++) {
+			const win = buildTranscriptWindow(pending, cfg.autoExtractMaxMessages);
+			if (!win.text.trim() || win.consumed === 0) {
+				advance();
+				return;
+			}
+			const usedSubagent = await runExtractionSubagent(ctx, dir, win.text, model, cfg.autoExtractMaxTurns);
+			if (!usedSubagent) await runExtractionSingleShot(ctx, dir, win.text, model);
+			advanceTo(pending[win.consumed - 1]?.id);
+			pending = pending.slice(win.consumed);
+		}
+		if (pending.length) debugLog(`extraction chunk cap reached — ${pending.length} message(s) deferred to the next settled run`);
 	} catch {
 		st.cursor.failures++;
-		if (st.cursor.failures >= 3 && !st.cursor.disabled) {
+		// Exponential backoff (30s, 60s, 120s … capped 30m) instead of hammering
+		// every settle; disabled for the session only after 5 consecutive failures.
+		const delaySec = Math.min(1800, 30 * 2 ** (st.cursor.failures - 1));
+		st.cursor.nextRetryAt = new Date(Date.now() + delaySec * 1000).toISOString();
+		if (st.cursor.failures >= 5 && !st.cursor.disabled) {
 			st.cursor.disabled = true;
 			if (ctx.hasUI) {
 				ctx.ui.notify(
@@ -1954,7 +3291,7 @@ function extractSlot(dir: string): ExtractSlot {
 async function drainExtraction(ctx: ExtensionContext): Promise<void> {
 	const dir = storeDir(ctx.cwd);
 	const st = sessionState(dir, ctx.sessionManager.getSessionId());
-	if (st.memoryUsed || st.cursor.disabled) return;
+	if (st.memoryUsed || st.cursor.disabled || st.prefs.learnMemories === false) return;
 	if (dreamingDirs.has(dir)) {
 		// A /mem dream is consolidating this store — don't race it. The cursor does
 		// not advance, so the next settled run extracts this prose then.
@@ -1982,12 +3319,36 @@ async function drainExtraction(ctx: ExtensionContext): Promise<void> {
 	}
 }
 
-function buildSection(entries: MemoryEntry[], project: string, budget: number): { text?: string; keys: string[] } {
-	const decisions = entries.filter((e) => e.tag === "decision").slice(-8);
-	const actions = entries.filter((e) => e.tag === "action").slice(-4);
-	const notes = entries.filter((e) => e.tag === "note" || e.tag === "context").slice(-4);
-	const picked = [...decisions, ...actions, ...notes].sort((a, b) => a.ts.localeCompare(b.ts));
-	if (picked.length === 0) return { keys: [] };
+export function buildSection(
+	entries: MemoryEntry[],
+	project: string,
+	budget: number,
+	fileStatus: Map<string, string> = new Map(),
+	usage: Map<string, UsageRecord> = new Map(),
+): { text?: string; keys: string[]; files: string[] } {
+	const isProvisional = (e: MemoryEntry): boolean => !!e.file && fileStatus.get(e.file) === "provisional";
+	const isStale = (e: MemoryEntry): boolean => !!e.file && !!usage.get(e.file)?.stale;
+	// Per-tag quotas fill from consolidated facts first; provisional (auto-extracted,
+	// not yet idle-promoted) facts only take the leftover slots, labelled unconfirmed.
+	// Facts marked stale (verified wrong at use time) are excluded from injection.
+	const pickTag = (list: MemoryEntry[], quota: number): MemoryEntry[] => {
+		const live = list.filter((e) => !isStale(e));
+		// Within a tier, directly-asserted facts (user origin) win quota over
+		// inferred ones; newest wins within the same origin rank.
+		const byPriority = (a: MemoryEntry, b: MemoryEntry): number =>
+			originRank(a.origin) - originRank(b.origin) || b.ts.localeCompare(a.ts);
+		const confirmed = [...live.filter((e) => !isProvisional(e))].sort(byPriority).slice(0, quota);
+		const remainder = quota - confirmed.length;
+		const provisional = remainder > 0 ? [...live.filter(isProvisional)].sort(byPriority).slice(0, remainder) : [];
+		return [...confirmed, ...provisional];
+	};
+	const picked = [
+		...pickTag(entries.filter((e) => e.tag === "decision"), 8),
+		...pickTag(entries.filter((e) => e.tag === "action"), 4),
+		...pickTag(entries.filter((e) => e.tag === "note" || e.tag === "context"), 4),
+	].sort((a, b) => a.ts.localeCompare(b.ts));
+	if (picked.length === 0) return { keys: [], files: [] };
+	const hasProvisional = picked.some(isProvisional);
 
 	const lines: string[] = [
 		`Durable memory for project "${project}" (.pi/memory/ in this folder, ${entries.length} entries).`,
@@ -1995,18 +3356,27 @@ function buildSection(entries: MemoryEntry[], project: string, budget: number): 
 		"Entries are point-in-time context: verify anything naming a file, flag, or command before",
 		"relying on it, and if one conflicts with what you observe now, trust what you observe —",
 		"then update or remove the stale entry. Use the memory tool to add more or search the full log.",
+		...(hasProvisional ? ["Entries marked provisional were auto-extracted and not yet consolidated — treat as unconfirmed."] : []),
 		"",
 	];
 	let used = 0;
 	const keys: string[] = [];
-	for (const e of picked.reverse()) {
-		const line = formatEntryLine(e, 200, 10);
+	const files: string[] = [];
+	// Budget order: confirmed facts newest-first, then provisional newest-first.
+	const ordered = [...picked.filter((e) => !isProvisional(e)).reverse(), ...picked.filter(isProvisional).reverse()];
+	for (const e of ordered) {
+		const why = e.body?.match(/\*\*Why:\*\*\s*(.+)/)?.[1];
+		const line =
+			formatEntryLine(e, 200, 10) +
+			(why ? ` — Why: ${truncate(why, 160)}` : "") +
+			(isProvisional(e) ? " (provisional — unconfirmed)" : "");
 		if (used + line.length > budget) break;
 		lines.push(line);
 		keys.push(entryKey(e));
+		if (e.file) files.push(e.file);
 		used += line.length + 1;
 	}
-	return { text: lines.join("\n"), keys };
+	return { text: lines.join("\n"), keys, files };
 }
 
 /**
@@ -2065,10 +3435,43 @@ export default function piMemory(pi: ExtensionAPI) {
 		refreshStatus(ctx);
 		const dir = storeDir(ctx.cwd);
 		const sid = ctx.sessionManager.getSessionId();
+		const cfg = loadConfig(dir);
+		const prefs = sessionState(dir, sid).prefs;
+		// Global + per-session use gates (checked every turn; the section itself
+		// stays snapshot-cached per session for prefix-cache stability).
+		if (!cfg.useMemories || prefs.useMemories === false) {
+			delete event.systemPromptOptions.sections.memory;
+			return;
+		}
 		let section = sectionCache.get(sid);
 		if (!sectionCache.has(sid)) {
-			const built = buildSection(dedupeByFile(readLog(dir)), projectLabel(ctx.cwd), loadConfig(dir).injectBudgetChars);
-			section = built.text;
+			const fileStatus = new Map(loadMemoryFiles(dir).map(({ file, info }) => [`memories/${basename(file)}`, info.status]));
+			const built = buildSection(
+				entriesWithBodies(dir, dedupeByFile(readLog(dir))),
+				projectLabel(ctx.cwd),
+				cfg.injectBudgetChars,
+				fileStatus,
+				loadUsageMap(dir),
+			);
+			// Usage: once per session per injected file (this branch runs only on cache miss).
+			if (built.files.length) recordUsage(dir, built.files, "injected");
+			const parts: string[] = [];
+			if (built.text) parts.push(built.text);
+			const globalDir = resolveGlobalMemoryDir(ctx);
+			if (globalDir) {
+				const globalStatus = new Map(loadMemoryFiles(globalDir).map(({ file, info }) => [`memories/${basename(file)}`, info.status]));
+				const globalBuilt = buildSection(
+					entriesWithBodies(globalDir, dedupeByFile(readLog(globalDir))),
+					"global",
+					Math.min(cfg.injectBudgetChars, 1200),
+					globalStatus,
+					loadUsageMap(globalDir),
+				);
+				if (globalBuilt.text) parts.push(`Global memory (all projects):\n${globalBuilt.text}`);
+				if (globalBuilt.files.length) recordUsage(globalDir, globalBuilt.files, "injected");
+				for (const key of globalBuilt.keys) recallState(sid).surfaced.add(key);
+			}
+			section = parts.length ? parts.join("\n\n") : undefined;
 			// Entries visible in the prompt count as surfaced, so later recalls
 			// rank them last and push into older history instead of repeating.
 			for (const key of built.keys) recallState(sid).surfaced.add(key);
@@ -2089,6 +3492,14 @@ export default function piMemory(pi: ExtensionAPI) {
 	pi.on("agent_settled", async (event, ctx) => {
 		if (event.aborted) return;
 		const dir = storeDir(ctx.cwd);
+		// Opportunistic idle-promotion checkpoint for long-lived sessions (other
+		// sessions' facts can cross the idle threshold while this one runs).
+		// Runs before extraction starts, so it never races the pass below.
+		maybePromotePendingPromotions(ctx, dir);
+		// Per-session learn gate (/mem learn off): this session contributes
+		// nothing to future memories via auto-extraction. Explicit memory-tool
+		// writes in the session are unaffected (direct user/agent intent).
+		if (sessionState(dir, ctx.sessionManager.getSessionId()).prefs.learnMemories === false) return;
 		const cfg = loadConfig(dir);
 		if (!cfg.autoExtract) return;
 		if (ctx.mode === "print" || ctx.mode === "json") {
@@ -2107,9 +3518,10 @@ export default function piMemory(pi: ExtensionAPI) {
 		label: "Memory",
 		description:
 			"Persistent per-project memory that survives compaction and new sessions. " +
-			"remember: store a decision, note, or action (durable: true promotes it to a memories/ file + index). " +
+			"remember: store a decision, note, or action (durable: true promotes it to a memories/ file + index; file: updates that fact file in place; supersedes: archives replaced fact file(s)). " +
 			"forget: delete memory (file: exact memories/ path, or query: best matching entries + their fact files). " +
-			"recall: search the log. recent: list newest entries.",
+			"recall: search the log. recent: list newest entries. " +
+			"verify/stale: stamp a fact file (file: or query:) as checked-current or wrong at use time.",
 		promptSnippet: "Store or recall durable decisions and project context",
 		promptGuidelines: [
 			"Use memory (action: remember) when a decision is made, a constraint is agreed, or a surprising finding is confirmed, so it survives compaction.",
@@ -2118,9 +3530,12 @@ export default function piMemory(pi: ExtensionAPI) {
 			"Recall ranks entries already surfaced this session last and caches identical queries; do not repeat a recall that adds nothing — grep .pi/memory/log.jsonl for the full history.",
 			"Recalled entries reflect what was true when written; verify anything naming a file, flag, or command before relying on it.",
 			"Do not store what the codebase already records (code patterns, file structure, git history, build config) or what only matters to the current conversation; store decisions, constraints, preferences, and the non-obvious part instead.",
+			"To correct an existing durable fact, use remember with durable: true and file: <its memories/ name> — it updates that file in place (created date kept) instead of leaving a contradicting duplicate. Use supersedes: <old file> when a differently-titled fact replaces it; the old file is archived under .pi/memory/archive/, not deleted.",
+			"Never include secrets, API keys, tokens, or passwords in memory text — the host rejects secret-like content on every write path and nothing is stored.",
+			"When you verify a recalled/injected fact against the codebase, record it with memory verify (file: or query:) so it earns confirmed status (provisional facts promote immediately). When a fact is wrong, mark it stale instead of silently ignoring it — stale facts are excluded from injection and archived by the next dream.",
 		],
 		parameters: Type.Object({
-			action: StringEnum(["remember", "forget", "recall", "recent"] as const),
+			action: StringEnum(["remember", "forget", "recall", "recent", "verify", "stale"] as const),
 			text: Type.Optional(Type.String({ description: "What to store (remember)." })),
 			tag: Type.Optional(
 				StringEnum(TAGS, {
@@ -2130,8 +3545,19 @@ export default function piMemory(pi: ExtensionAPI) {
 			durable: Type.Optional(
 				Type.Boolean({ description: "Promote to a memories/ fact file + MEMORY.md index pointer. Default false." }),
 			),
-			query: Type.Optional(Type.String({ description: "Search text (recall), or text to match for deletion (forget: best 10 matches)." })),
-			file: Type.Optional(Type.String({ description: "Exact fact file to delete (forget), e.g. \"deploy-target.md\" or \"memories/deploy-target.md\"." })),
+			query: Type.Optional(Type.String({ description: "Search text (recall), text to match for deletion (forget: best 10 matches), or facts to stamp (verify/stale: best matches)." })),
+			file: Type.Optional(
+				Type.String({
+					description:
+						"Exact fact file: forget deletes it; remember (durable: true) updates it in place instead of duplicating; verify/stale stamps it as checked/wrong, e.g. \"deploy-target.md\" or \"memories/deploy-target.md\".",
+				}),
+			),
+			supersedes: Type.Optional(
+				Type.String({
+					description:
+						"Remember (durable: true): comma-separated memories/ file(s) this new fact replaces. They are archived under .pi/memory/archive/ and removed from the live store; the new file records supersedes:.",
+				}),
+			),
 			limit: Type.Optional(Type.Number({ description: "Max results (recent/recall). Default 10." })),
 		}),
 
@@ -2145,27 +3571,91 @@ export default function piMemory(pi: ExtensionAPI) {
 				if (!text) {
 					return { content: [{ type: "text", text: "Nothing to remember: empty text." }], details: { ok: false } };
 				}
-				const tag = params.tag ?? "decision";
+				if ((params.file?.trim() || params.supersedes?.trim()) && !params.durable) {
+					return {
+						content: [{ type: "text", text: "Nothing to remember: file:/supersedes: only apply with durable: true (fact-file update/replacement)." }],
+						details: { ok: false },
+					};
+				}
+				// Host-side secret gate on every remember path (journal-only included):
+				// the store is plain files and may be shared via git.
+				const secrets = secretKinds(text);
+				if (secrets.length) {
+					return {
+						content: [{ type: "text", text: `Nothing stored: secret-like content detected (${secrets.join(", ")}). Remove secrets/credentials and store only the non-sensitive fact.` }],
+						details: { ok: false, secretLike: secrets },
+					};
+				}
+				let tag: Tag = params.tag ?? "decision";
+				let writeTag: Tag = tag;
+				let file: string | undefined;
+				let isNew: boolean | undefined;
+				let superseded: string[] = [];
+				let archived: string[] = [];
+				let missingSuperseded: string[] = [];
+				if (params.durable) {
+					try {
+						let targetFile = params.file?.trim() || undefined;
+						writeTag = tag;
+						if (targetFile) {
+							const resolved = resolveMemoryFileRel(targetFile);
+							if ("error" in resolved) {
+								return { content: [{ type: "text", text: `Nothing stored: file: ${resolved.error}` }], details: { ok: false } };
+							}
+							targetFile = resolved.relPath;
+							// Updating in place without an explicit tag keeps the file's type.
+							const abs = join(dir, resolved.relPath);
+							if (!params.tag && existsSync(abs)) {
+								writeTag = parseMemoryFile(readFileSync(abs, "utf8"), resolved.base.slice(0, -3)).type;
+							}
+						}
+						// Durable promotion (ZCode-style): one fact file + MEMORY.md index pointer.
+						// file: upserts in place; supersedes: archives replaced files.
+						const res = writeMemoryFile(dir, {
+							title: text.replace(/\s+/g, " ").trim().slice(0, 60),
+							description: truncate(text, 200),
+							tag: writeTag,
+							body: text,
+							source: "memory-tool",
+							targetFile,
+							supersedes: params.supersedes
+								?.split(",")
+								.map((s) => s.trim())
+								.filter(Boolean),
+						});
+						file = res.relPath;
+						tag = writeTag;
+						isNew = res.isNew;
+						superseded = res.superseded;
+						archived = res.archived;
+						missingSuperseded = res.missingSuperseded;
+						if (superseded.length) removeJournalLinesForFiles(dir, new Set(superseded));
+						rebuildMemoryIndex(dir);
+					} catch (err) {
+						return { content: [{ type: "text", text: `Nothing stored: ${err instanceof Error ? err.message : String(err)}.` }], details: { ok: false } };
+					}
+				}
 				// Direct memory write this run → the auto-extraction pass skips (ZCode-style gate).
 				sessionState(dir, ctx.sessionManager.getSessionId()).memoryUsed = true;
-				let file: string | undefined;
-				if (params.durable) {
-					// Durable promotion (ZCode-style): one fact file + MEMORY.md index pointer.
-					const res = writeMemoryFile(dir, {
-						title: text.replace(/\s+/g, " ").trim().slice(0, 60),
-						description: truncate(text, 200),
-						tag,
-						body: text,
-						source: "memory-tool",
-					});
-					rebuildMemoryIndex(dir);
-					file = res.relPath;
-				}
-				appendLog(dir, logEntry(ctx, tag, text, { file }));
+				appendLog(dir, logEntry(ctx, tag, text, { file, ...(superseded.length ? { supersedes: superseded } : {}) }));
 				refreshStatus(ctx);
+				const supersededNote = superseded.length
+					? ` Superseded and archived under .pi/memory/archive/: ${superseded.map((f) => basename(f)).join(", ")}.`
+					: "";
+				const missingNote =
+					missingSuperseded.length && !superseded.length
+						? ` (supersedes: not found, nothing archived: ${missingSuperseded.map((f) => basename(f)).join(", ")})`
+						: "";
 				return {
-					content: [{ type: "text", text: `Stored ${tag} for ${project} in .pi/memory/.${file ? ` Promoted to ${file}.` : ""}` }],
-					details: { ok: true },
+					content: [
+						{
+							type: "text",
+							text: file
+								? `${isNew === false ? "Updated" : "Stored"} ${tag} for ${project} in .pi/memory/. Promoted to ${file}.${supersededNote}${missingNote}`
+								: `Stored ${tag} for ${project} in .pi/memory/.`,
+						},
+					],
+					details: { ok: true, file, isNew, superseded, archived, missingSuperseded },
 				};
 			}
 
@@ -2236,6 +3726,8 @@ export default function piMemory(pi: ExtensionAPI) {
 					writeFileSync(logFile, kept.length ? `${kept.join("\n")}\n` : "", "utf8");
 				}
 				rebuildMemoryIndex(dir);
+				prunePendingPromotions(dir, targetFiles); // forgotten files must never promote back to life
+				removeUsageForFiles(dir, targetFiles);
 				refreshStatus(ctx);
 				const parts: string[] = [];
 				if (removedFiles) parts.push(`${removedFiles} fact file(s)`);
@@ -2243,6 +3735,67 @@ export default function piMemory(pi: ExtensionAPI) {
 				return {
 					content: [{ type: "text", text: parts.length ? `Forgot ${parts.join(" and ")} for ${project}. MEMORY.md curated notes above "## Memory files" are untouched.` : "forget: nothing matched — nothing removed." }],
 					details: { ok: true, files: removedFiles, lines: removedLines },
+				};
+			}
+
+			if (params.action === "verify" || params.action === "stale") {
+				// Use-time feedback: the agent checked a fact against reality. Verify
+				// promotes provisional → consolidated and clears stale; stale excludes
+				// the fact from injection and blocks promotion (dream archives it).
+				const mode = params.action;
+				const memDir = memoriesDir(dir);
+				const targetFiles = new Set<string>();
+				let journalOnly = 0;
+				if (params.file?.trim()) {
+					const resolved = resolveMemoryFileRel(params.file);
+					if ("error" in resolved) {
+						return { content: [{ type: "text", text: `${mode} file: ${resolved.error}` }], details: { ok: false } };
+					}
+					if (!existsSync(join(dir, resolved.relPath))) {
+						return { content: [{ type: "text", text: `${mode} file: no such file: ${resolved.base}` }], details: { ok: false } };
+					}
+					targetFiles.add(resolved.relPath);
+				} else if (params.query?.trim()) {
+					const qKey = params.query.toLowerCase().replace(/\s+/g, " ").trim();
+					const tokens = tokenize(params.query);
+					const matched = readLog(dir)
+						.map((e) => ({ e, score: scoreEntry(e, tokens, qKey) }))
+						.filter((x) => x.score > 0)
+						.sort((a, b) => b.score - a.score || b.e.ts.localeCompare(a.e.ts))
+						.slice(0, 10);
+					if (!matched.length) {
+						return { content: [{ type: "text", text: `${mode} query: 0 matches for "${params.query}" — nothing stamped.` }], details: { ok: true, count: 0 } };
+					}
+					for (const { e } of matched) {
+						if (e.file && existsSync(join(dir, e.file))) targetFiles.add(e.file);
+						else journalOnly++;
+					}
+				} else {
+					return {
+						content: [{ type: "text", text: `${mode} needs file: (a memories/ path) or query: (text to match — the best 10 matches are stamped).` }],
+						details: { ok: false },
+					};
+				}
+				const flipped: string[] = [];
+				for (const rel of targetFiles) {
+					const abs = join(dir, rel);
+					const info = parseMemoryFile(readFileSync(abs, "utf8"), basename(rel, ".md"));
+					if (mode === "verify" && info.status === "provisional" && setMemoryFileStatus(dir, rel, "consolidated")) flipped.push(rel);
+					appendLog(dir, logEntry(ctx, info.type, `(${mode === "verify" ? "verified" : "stale"}) ${info.description || truncate(info.body, 200)}`, { tool: mode, file: rel }));
+				}
+				recordUsage(dir, [...targetFiles], mode === "verify" ? "verified" : "stale");
+				if (flipped.length) rebuildMemoryIndex(dir);
+				sessionState(dir, ctx.sessionManager.getSessionId()).memoryUsed = true;
+				refreshStatus(ctx);
+				const label = mode === "verify" ? "verified" : "marked stale";
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Stamped ${targetFiles.size + journalOnly} entr${targetFiles.size + journalOnly === 1 ? "y" : "ies"} as ${label} for ${project}${flipped.length ? `; promoted ${flipped.length} provisional fact(s) to consolidated` : ""}.`,
+						},
+					],
+					details: { ok: true, count: targetFiles.size + journalOnly, files: [...targetFiles], flipped },
 				};
 			}
 
@@ -2269,10 +3822,19 @@ export default function piMemory(pi: ExtensionAPI) {
 					};
 				}
 				const tokens = tokenize(params.query);
-				const scored = entries
+				const recallStatus = new Map(loadMemoryFiles(dir).map(({ file, info }) => [`memories/${basename(file)}`, info.status]));
+				const recallUsage = loadUsageMap(dir);
+				const isProvisional = (e: MemoryEntry): boolean => !!e.file && recallStatus.get(e.file) === "provisional";
+				const isStale = (e: MemoryEntry): boolean => !!e.file && !!recallUsage.get(e.file)?.stale;
+				const tier = (e: MemoryEntry): number => (isStale(e) ? 2 : isProvisional(e) ? 1 : 0);
+				const scored = entriesWithBodies(dir, entries)
 					.map((e) => ({ e, score: scoreEntry(e, tokens, qKey) }))
 					.filter((x) => x.score > 0)
-					.sort((a, b) => b.score - a.score || b.e.ts.localeCompare(a.e.ts));
+					// Score first, then confirmed < provisional < stale, then origin authority, then newest.
+					.sort(
+						(a, b) =>
+							b.score - a.score || tier(a.e) - tier(b.e) || originRank(a.e.origin) - originRank(b.e.origin) || b.e.ts.localeCompare(a.e.ts),
+					);
 				// Entries already surfaced this session (injected snapshot or an
 				// earlier recall) rank last, so a repeated search makes progress
 				// into older history instead of returning the same set.
@@ -2289,10 +3851,15 @@ export default function piMemory(pi: ExtensionAPI) {
 					const key = entryKey(x.e);
 					const wasSeen = st.surfaced.has(key);
 					st.surfaced.add(key);
-					return formatEntryLine(x.e, 240) + (wasSeen ? " (surfaced earlier this session)" : "");
+					return (
+						formatEntryLine(x.e, 240) +
+						(isStale(x.e) ? " (marked stale — verified wrong, do not rely on it)" : isProvisional(x.e) ? " (provisional — unconfirmed)" : "") +
+						(wasSeen ? " (surfaced earlier this session)" : "")
+					);
 				});
 				const note = fresh.length && seen.length ? ` — ${seen.length} already-surfaced entr${seen.length === 1 ? "y" : "ies"} ranked last` : "";
-				const text = `${picked.length} hit(s) for "${params.query}"${note}:\n${lines.join("\n")}\nEntries reflect what was true when written; verify anything naming a file, flag, or command.`;
+				const text = `${picked.length} hit(s) for "${params.query}"${note}:\n${lines.join("\n")}\nEntries reflect what was true when written; verify anything naming a file, flag, or command (memory verify stamps it checked).`;
+				recordUsage(dir, picked.flatMap((x) => (x.e.file ? [x.e.file] : [])), "recalled");
 				st.budgetUsed += text.length;
 				st.cache.set(qKey, { text, count: picked.length });
 				return { content: [{ type: "text", text }], details: { ok: true, count: picked.length } };
@@ -2310,7 +3877,7 @@ export default function piMemory(pi: ExtensionAPI) {
 
 	pi.registerCommand("mem", {
 		description:
-			"Show this project's durable memory (/mem, /mem last [n], /mem path, /mem zcode [dir], /mem zcode promote [all|query|1,4-9], /mem auto [on|off], /mem auto-dream [on|off], /mem dream [focus])",
+			"Show this project's durable memory (/mem, /mem last [n], /mem path, /mem audit [fix], /mem migrate, /mem promote, /mem proposals, /mem use|learn [on|off], /mem session, /mem global [on|off|path], /mem clear, /mem zcode [dir], /mem zcode promote [all|query|1,4-9], /mem auto [on|off], /mem auto-dream [on|off], /mem dream [focus])",
 		handler: async (args, ctx: ExtensionContext) => {
 			const dir = storeDir(ctx.cwd);
 			const [sub, ...rest] = (args ?? "").trim().split(/\s+/);
@@ -2327,6 +3894,7 @@ export default function piMemory(pi: ExtensionAPI) {
 						const st = sessionState(dir, ctx.sessionManager.getSessionId());
 						st.cursor.disabled = false;
 						st.cursor.failures = 0;
+						st.cursor.nextRetryAt = undefined;
 						persistCursor(dir, ctx.sessionManager.getSessionId(), st);
 					}
 					ctx.ui.notify(`memory: auto-extraction ${mode === "on" ? "enabled" : "disabled"} for ${projectLabel(ctx.cwd)}`, "info");
@@ -2353,6 +3921,149 @@ export default function piMemory(pi: ExtensionAPI) {
 						"info",
 					);
 				}
+				return;
+			}
+			if (sub === "audit") {
+				if (rest[0] === "fix") {
+					if (dreamingDirs.has(dir) || extractSlots.get(dir)?.running) {
+						ctx.ui.notify("memory audit fix: a dream/extraction pass is running — retry once it settles", "warning");
+						return;
+					}
+					const fixed = repairMemoryStore(ctx, dir);
+					refreshStatus(ctx);
+					const after = auditMemoryStore(dir);
+					ctx.ui.notify(
+						`memory audit fix: linked ${fixed.orphansLinked} orphan file(s), removed ${fixed.missingPointersRemoved} missing-file pointer(s), materialized ${fixed.materialized} journal-only entr${fixed.materialized === 1 ? "y" : "ies"}. ${after.issues.length} issue(s) remain (schema/secret/duplicate need manual fixes) — run /mem audit.`,
+						"info",
+					);
+					return;
+				}
+				const report = auditMemoryStore(dir);
+				if (report.issues.length === 0) {
+					ctx.ui.notify(
+						`memory audit: clean — ${report.filesChecked} fact file(s), ${report.journalEntries} journal entries, no schema/orphan/secret-like issues (archive/ excluded).`,
+						"info",
+					);
+				} else {
+					const shown = report.issues.slice(0, 50);
+					const hasSecret = report.issues.some((i) => i.kind === "secret-like");
+					ctx.ui.notify(
+						`memory audit: ${report.issues.length} issue(s) across ${report.filesChecked} fact file(s) / ${report.journalEntries} journal entries` +
+							`${hasSecret ? " — SECRET-LIKE CONTENT FOUND, remove it before sharing this store" : ""}:\n` +
+							shown.map((i) => `- [${i.kind}] ${i.file}: ${i.detail}`).join("\n") +
+							(report.issues.length > shown.length ? `\n… ${report.issues.length - shown.length} more` : "") +
+							`\nRun /mem audit fix for structural repairs (orphans/missing pointers/journal-only); fix schema/secret issues by hand or forget them (/mem path); superseded copies live under .pi/memory/archive/.`,
+						hasSecret ? "warning" : "info",
+					);
+				}
+				return;
+			}
+			if (sub === "migrate") {
+				if (dreamingDirs.has(dir) || extractSlots.get(dir)?.running) {
+					ctx.ui.notify("memory migrate: a dream/extraction pass is running — retry once it settles", "warning");
+					return;
+				}
+				const res = migrateStore(ctx, dir, { force: true });
+				refreshStatus(ctx);
+				ctx.ui.notify(
+					res.alreadyMigrated
+						? `memory migrate: store already at v${res.storeVersion} — forced rescan materialized ${res.materialized} journal-only entr${res.materialized === 1 ? "y" : "ies"}, queued ${res.provisionalQueued} provisional fact(s).`
+						: `memory migrate: store upgraded to v${res.storeVersion} — materialized ${res.materialized} journal-only entr${res.materialized === 1 ? "y" : "ies"} into fact files, queued ${res.provisionalQueued} provisional fact(s) for idle promotion. Legacy fact files were left untouched (missing status reads as consolidated).`,
+					"info",
+				);
+				return;
+			}
+			if (sub === "promote") {
+				const advanced = maybePromotePendingPromotions(ctx, dir, { force: true, quiet: true });
+				const remaining = pendingPromotionCount(dir);
+				ctx.ui.notify(
+					advanced || remaining
+						? `memory promote: advanced ${advanced} fact(s) (consolidated/materialized, forced — idle gate is ${loadConfig(dir).promotionIdleHours}h). ${remaining} still pending (per-pass cap: ${loadConfig(dir).promotionMaxPerStartup}).`
+						: `memory promote: nothing pending (auto-extracted facts promote automatically after ${loadConfig(dir).promotionIdleHours}h idle).`,
+					"info",
+				);
+				return;
+			}
+			if (sub === "use" || sub === "learn") {
+				const sid = ctx.sessionManager.getSessionId();
+				const st = sessionState(dir, sid);
+				const key = sub === "use" ? "useMemories" : "learnMemories";
+				const mode = rest[0];
+				if (mode === "on" || mode === "off") {
+					st.prefs = { ...st.prefs, [key]: mode === "on" };
+					persistSessionPrefs(dir, sid, st.prefs);
+					ctx.ui.notify(
+						sub === "use"
+							? `memory: ${mode === "on" ? "this session will inject" : "this session will NOT inject"} memories (takes effect next turn; global useMemories=${loadConfig(dir).useMemories ? "on" : "off"} still applies)`
+							: `memory: this session will ${mode === "on" ? "contribute to" : "NOT contribute to"} future memories via auto-extraction (explicit remember still works)`,
+						"info",
+					);
+				} else {
+					ctx.ui.notify(
+						`memory: ${sub} for this session is ${st.prefs[key] === false ? "OFF" : "ON"} (/mem ${sub} on|off)`,
+						"info",
+					);
+				}
+				return;
+			}
+			if (sub === "session") {
+				const sid = ctx.sessionManager.getSessionId();
+				const prefs = sessionState(dir, sid).prefs;
+				const cfg = loadConfig(dir);
+				ctx.ui.notify(
+					`memory session ${sid.slice(0, 8)}: use=${prefs.useMemories === false ? "off" : "on"} (global ${cfg.useMemories ? "on" : "off"}), learn=${prefs.learnMemories === false ? "off" : "on"} (global autoExtract=${cfg.autoExtract ? "on" : "off"}). /mem use|learn on|off`,
+					"info",
+				);
+				return;
+			}
+			if (sub === "global") {
+				const mode = rest[0];
+				if (mode === "on" || mode === "off") {
+					saveConfig(dir, { globalMemory: mode === "on" });
+					ctx.ui.notify(
+						`memory: global tier ${mode} for this project${mode === "on" ? ` — injecting from ${resolveGlobalMemoryDir(ctx)} (read-only; populate by hand or copy fact files there)` : ""}`,
+						"info",
+					);
+				} else {
+					const cfg = loadConfig(dir);
+					ctx.ui.notify(
+						`memory: global tier is ${cfg.globalMemory ? "ON" : "OFF"}${cfg.globalMemory ? ` at ${resolveGlobalMemoryDir(ctx)}` : ` (would be ${join(getAgentDir(), "memory")})`}. /mem global on|off|path`,
+						"info",
+					);
+				}
+				return;
+			}
+			if (sub === "proposals") {
+				const counts = generateProposals(dir);
+				const file = join(dir, "proposals.md");
+				const text = existsSync(file) ? readFileSync(file, "utf8") : "";
+				ctx.ui.notify(
+					counts.contradictions + counts.candidates
+						? `memory proposals (${counts.contradictions} AGENTS.md contradiction(s), ${counts.candidates} promotion candidate(s)) — ${file}:\n${text.slice(0, 3000)}`
+						: `memory proposals: none — no AGENTS.md contradictions annotated and no consolidated fact at ≥${loadConfig(dir).proposalMinUses} tracked uses yet (${file}).`,
+					"info",
+				);
+				return;
+			}
+			if (sub === "clear") {
+				if (dreamingDirs.has(dir)) {
+					ctx.ui.notify("memory clear: a dream is running — retry once it settles", "warning");
+					return;
+				}
+				const ok = await ctx.ui.confirm(
+					"Clear all pi-memory facts in this project?",
+					`Everything in ${dir} (fact files, journal, usage, pending queue) is backed up under archive/<timestamp>-pre-clear/ first, then wiped. Curated MEMORY.md notes are included in the backup. This cannot be undone except from that backup.`,
+				);
+				if (!ok) {
+					ctx.ui.notify("memory clear: cancelled — nothing changed.", "info");
+					return;
+				}
+				const res = clearMemoryStore(dir);
+				const sid = ctx.sessionManager.getSessionId();
+				sectionCache.delete(sid);
+				recallStateCache.delete(sid);
+				refreshStatus(ctx);
+				ctx.ui.notify(`memory clear: store reset (${res.filesBackedUp} file(s) backed up to .pi/memory/${res.backupDir}/).`, "info");
 				return;
 			}
 			if (sub === "dream") {
@@ -2399,6 +4110,11 @@ export default function piMemory(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		refreshStatus(ctx);
+		// Idle promotion checkpoint (the pi-closes-for-6h case): flip provisional
+		// facts whose source sessions have been idle past promotionIdleHours.
+		maybePromotePendingPromotions(ctx, storeDir(ctx.cwd));
+		const globalDir = resolveGlobalMemoryDir(ctx);
+		if (globalDir) maybePromotePendingPromotions(ctx, globalDir);
 		if (!loadConfig(storeDir(ctx.cwd)).notifyOnStart || _event.reason !== "startup") return;
 		ctx.ui.notify(`memory: ${readLog(storeDir(ctx.cwd)).length} entries for ${projectLabel(ctx.cwd)}`, "info");
 	});

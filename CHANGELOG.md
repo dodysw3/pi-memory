@@ -1,5 +1,118 @@
 # Changelog
 
+## [Unreleased]
+
+- Backlog completion (body retrieval, per-session controls, proposals,
+  chunked extraction, store ops, model presets, global tier):
+  - **Body-aware retrieval + digest.** `recall` scores fact bodies (attached
+    host-side via `entriesWithBodies`; orphan files synthesized into the entry
+    set), injection renders `**Why:**` lines, and `DIGEST.md` (consolidated,
+    non-stale, newest first) regenerates with every index rebuild.
+  - **Origin weighting.** Facts carry `origin` (user/assistant/tool/
+    conversation, host-defaulted per pass, preserved on overwrite); quota
+    selection and recall tie-breaking prefer directly-asserted facts.
+  - **Per-session controls.** `/mem use on|off` (injection for this session,
+    persisted), `/mem learn on|off` (this session feeds auto-extraction),
+    `/mem session` (status), plus global `useMemories` config gate.
+  - **AGENTS.md proposals.** `proposals.md` (regenerated host-side) queues
+    dream-annotated AGENTS.md contradictions and consolidated facts at
+    ≥`proposalMinUses` tracked uses as promotion candidates; `/mem proposals`
+    reviews it. Nothing is applied automatically.
+  - **Chunked extraction windows.** Post-cursor messages are extracted in
+    forward windows (cursor advances per chunk, ≤16 chunks/settle), so huge
+    single runs no longer lose early messages; failures back off
+    exponentially (30s→30m, disabled after 5 consecutive).
+  - **Schema framework v3.** Migrations are ordered version steps
+    (`storeVersion`, stamped per step): v2 materializes/queues as before,
+    v3 generates digest/proposals and initializes the usage map.
+  - **Store ops.** `/mem clear` (confirmed; backs up to
+    `archive/<timestamp>-pre-clear/` then resets), `archiveRetentionDays`
+    pruning at promotion checkpoints, `/mem audit fix` (links orphans,
+    drops missing pointers, materializes journal-only entries).
+  - **Model presets.** `autoExtractModel: "economy"` / `dreamModel: "quality"`
+    resolve cheapest-/strongest-looking available models by id heuristic.
+  - **Opt-in global tier.** `globalMemory` additionally injects a cross-project
+    store (`<agentDir>/memory/` or `globalMemoryDir`) below project facts
+    (read-only for extraction); `/mem global on|off|path`.
+  - Tests: `test/backlog.test.ts` (13 tests: bodies/orphans, Why+origin
+    quotas, digest/proposals, chunk windows, presets, prefs commands,
+    global resolution, clear/prune/repair, tool + dream-bookkeeping integration).
+
+- Lifecycle closure (journal-only hole + usage/decay + store migration):
+  - **Journal-only entries materialize into fact files** at promotion
+    checkpoints: non-durable `remember` notes become consolidated files,
+    legacy single-shot `auto-extract` entries become provisional files queued
+    under their original session/timestamp; journal lines are replaced by
+    file-backed promotion lines (no duplicate views). ZCode import/promote
+    bookkeeping and secret-like entries stay journal-only (audit flags the
+    latter). The single-shot fallback now writes provisional fact files
+    directly (existing consolidated facts keep their status via
+    `preserveExistingStatus`). Opt out with `materializeJournalOnly: false`.
+  - **Usage/feedback persistence + `verify`/`stale` actions.** Per-fact
+    injected/recalled counts (throttled: injection once per session, recall
+    once per executed query), `verifiedAt`, and stale marks live in
+    `state.json`. `memory verify` stamps a fact checked (provisional facts
+    promote immediately); `memory stale` excludes it from injection, demotes
+    it in recall, and blocks idle promotion. Dream receives a usage summary
+    and archives stale facts plus tracked-but-unused (> `maxUnusedDays`,
+    default 90) unverified facts, unless they read as standing decisions.
+    No usage record = unknown, never decayed (legacy-safe).
+  - **Lazy store migration v1→v2** (`storeVersion` in `state.json`): runs at
+    promotion checkpoints or via `/mem migrate`; materializes journal-only
+    entries, queues unqueued provisional files, stamps the version last
+    (interruption-safe, idempotent). Legacy fact files are **not** rewritten
+    (missing `status` = consolidated, missing `updated` = `created`, no
+    fabricated usage); downgrade-safe (new fields additive). See README
+    "Upgrading existing stores".
+  - Tests: `test/lifecycle-closure.test.ts` (6 tests).
+
+- Two-stage fact lifecycle (Codex raw→consolidated analogue):
+  - **Auto-extraction now writes `status: provisional`** facts (host-stamped
+    `evidence_session`; overwriting an existing file keeps its status, legacy
+    files without status count as consolidated). Explicit `memory` writes and
+    dream writes are `consolidated` immediately. Provisional facts are
+    labelled "unconfirmed" and ranked below consolidated ones in the injected
+    `<memory>` section and `recall` (index/manifest mark them too).
+  - **Idle promotion queue.** Each extraction pass records its provisional
+    files per session in `state.json` (`pendingPromotions`, survives process
+    exit). A host-side pass flips them to `consolidated` once the session's
+    *latest* activity is older than `promotionIdleHours` (default 6, clamped
+    1–48) — evaluated at `session_start` and after settled runs, since pi has
+    no daemon to wake at the deadline (plus `/mem promote` to force). At most
+    `promotionMaxPerStartup` (default 16) flip per pass; flips are journaled
+    (`tool: "promotion"`), the index rebuilt, and dream/forget prune handled
+    files from the queue. `autoPromote: false` disables the idle gate.
+  - Direct-write gate no longer advances the extraction cursor when skipping
+    a pass (the session's prose is re-offered to the next pass instead of
+    being discarded), and `/mem promote` forces promotion on demand.
+  - Tests: `test/promotion.test.ts` (8 tests).
+
+- Integrity slice (Codex generated-field discipline, host-side):
+  - **Schema validation + secret redaction on every write path.** `write_memory`
+    and `memory remember` (journal-only included) reject secret-like content
+    (known key/token formats, bearer/JWT/private-key blocks, secret assignments;
+    placeholders and env refs excluded) and malformed fact files (missing
+    name/description, invalid type) before anything reaches disk. Writes are
+    normalized host-side: an existing file's `created` date is preserved,
+    `updated` is stamped, missing `type`/`created`/`source` are filled.
+    Fact frontmatter now carries `updated`, `source`, `status`, `supersedes`.
+  - **Upsert/supersede corrections.** `remember` with `durable: true` and
+    `file:` updates that fact file in place; a same-title durable write now
+    upserts the existing same-name file instead of forking a `-2.md`
+    duplicate (both versions previously stayed live until dream). New
+    `supersedes:` parameter archives replaced fact files under
+    `.pi/memory/archive/<timestamp>/`, removes them from the live store,
+    drops their journal lines, and records `supersedes:` on the new file.
+  - **Dream removals are archived, not deleted.** A successful dream pass
+    archives the pre-pass content of every file it removes (recovery/audit
+    trail) before dropping journal lines; a failed pass still rolls back.
+    Explicit `forget` and transcript forget-requests remain full purges —
+    forgotten content is never archived.
+  - **`/mem audit`** reports schema problems, duplicate fact names,
+    journal↔file orphans in both directions, and secret-like content
+    (redacted) across the live store.
+  - Tests: `test/memory-integrity.test.ts` (10 tests) alongside the ZCode suite.
+
 ## [1.4.0] - 2026-12-09
 
 - Dream → synthesizer (Claude Code Auto Dream parity, extended): `/mem dream`
