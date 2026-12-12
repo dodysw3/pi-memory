@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.1] - 2026-12-12
+
+- **Secret-scan false positive on placeholder expressions.** The
+  `secret-assignment` pattern now treats a backtick as a value quote and
+  excludes values containing `<`/`>`, so prose like
+  ``stored web password = `sha1(<password>+<same fixed key>)` `` no longer
+  flags, while real secrets in code spans (``password = `sk-...` ``) still do.
+
 ## [1.5.0] - 2026-12-10
 
 - Backlog completion (body retrieval, per-session controls, proposals,

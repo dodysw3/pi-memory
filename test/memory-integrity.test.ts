@@ -77,6 +77,7 @@ test("secret scan: catches real-looking secrets, ignores placeholders and prose"
 		`ghp_${"A".repeat(24)}`,
 		"Authorization: Bearer abcdefghijklmnop",
 		"-----BEGIN RSA PRIVATE KEY-----",
+		"password = `sk-proj-abcdefghijklmnop1234`",
 	];
 	for (const line of bad) {
 		assert.ok(scanForSecrets(line).length > 0, `expected secret-like finding: ${line.slice(0, 40)}`);
@@ -86,6 +87,7 @@ test("secret scan: catches real-looking secrets, ignores placeholders and prose"
 		"token bucket rate limits and password reset flows are documented in the wiki",
 		"Bearer token authentication is required for the API",
 		"deploy target is ml30, not prod",
+		"stored web password = `sha1(<password>+<same fixed key>)` documented in the wiki",
 	];
 	for (const line of ok) {
 		assert.deepEqual(scanForSecrets(line), [], `expected no findings: ${line}`);

@@ -525,7 +525,7 @@ const SECRET_PATTERNS: { kind: string; source: string; flags: string }[] = [
 	{
 		kind: "secret-assignment",
 		source:
-			"\\b(?:api[_-]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|secret|password|passwd|credentials?)s?\\s*[:=]\\s*[\"']?(?!<|\\$|\\{|\\.\\.\\.|xxx|your[-_]|example|placeholder|redacted)[^\\s\"']{8,}",
+			"\\b(?:api[_-]?key|apikey|client[_-]?secret|access[_-]?token|auth[_-]?token|secret|password|passwd|credentials?)s?\\s*[:=]\\s*[\"'`]?(?!<|\\$|\\{|`|\\.\\.\\.|xxx|your[-_]|example|placeholder|redacted)[^\\s\"'<>]{8,}",
 		flags: "gi",
 	},
 ];
